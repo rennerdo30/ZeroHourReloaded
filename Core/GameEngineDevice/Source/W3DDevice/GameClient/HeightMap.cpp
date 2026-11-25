@@ -2181,7 +2181,13 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 		Renderer::Set_Texture(1,nullptr);
 		m_stageTwoTexture->restore();
 
+#ifdef ZHR_USE_VULKAN
+		zhr_vk_set_terrain_pass_active(true);
+#endif
 		drawScorches();
+#ifdef ZHR_USE_VULKAN
+		zhr_vk_set_terrain_pass_active(false);
+#endif
 
 		Renderer::Set_Texture(0,nullptr);
 		Renderer::Set_Texture(1,nullptr);
