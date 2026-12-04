@@ -1269,10 +1269,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = vec4<f32>(mix(col.rgb, u.fog_color_and_enable.rgb, fog_factor), col.a);
     }
 
-    // Clamp Classic-side pixels to [0..1] just like D3D8 UNORM render targets so
-    // Split-Screen HDR (`R16G16B16A16_SFLOAT`) never overflows negative/signed combiner values.
+    // Clamp Classic-side pixels to [0..1] just like D3D8 UNORM render targets, and clamp
+    // PBR RGB >= 0.0 for unsigned 32-bit HDR targets (`B10G11R11_UFLOAT_PACK32`).
     if (!pbr_active) {
         col = vec4<f32>(clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(col.a, 0.0, 1.0));
+    } else {
+        col = vec4<f32>(max(col.rgb, vec3<f32>(0.0)), clamp(col.a, 0.0, 1.0));
     }
 
     return col;

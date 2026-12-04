@@ -255,6 +255,8 @@ impl VulkanRenderer {
             config.enable_validation,
             None,
             config.preferred_device_index,
+            config.width,
+            config.height,
         )?;
         let offscreen = OffscreenTarget::new(&mut ctx, config.width, config.height)?;
         let extent = vk::Extent2D {
@@ -275,6 +277,8 @@ impl VulkanRenderer {
             config.enable_validation,
             Some(display),
             config.preferred_device_index,
+            config.width,
+            config.height,
         )?;
         let swapchain = SwapchainState::new(
             &mut ctx,
@@ -1671,8 +1675,9 @@ impl VulkanRenderer {
         if do_ssao || do_smaa || capture_here {
             af.invalidate_graphics_bindings();
         }
+        let mut fuse_ssao_into_smaa = false;
         if do_ssao {
-            pp.apply_ssao(
+            let ssao_computed = pp.apply_ssao(
                 &self.ctx.device,
                 cmd,
                 af.slot_index,
@@ -1681,7 +1686,9 @@ impl VulkanRenderer {
                 af.depth_format,
                 af.last_3d_proj,
                 self.graphics,
+                !do_smaa,
             )?;
+            fuse_ssao_into_smaa = do_smaa && ssao_computed;
             af.ssao_applied = true;
         }
         if do_smaa {
@@ -1691,6 +1698,7 @@ impl VulkanRenderer {
                 af.slot_index,
                 af.hdr_scene,
                 self.graphics,
+                fuse_ssao_into_smaa,
             )?;
             af.hdr_scene = 1 - af.hdr_scene;
             af.smaa_applied = true;

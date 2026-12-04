@@ -12,7 +12,26 @@ use crate::shader::{compile_wgsl_to_spirv, create_shader_module};
 use crate::surface::HdrDisplayConfig;
 use crate::types::{GraphicsMode, GraphicsSettings};
 
-pub const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+pub const HDR_FORMAT: vk::Format = vk::Format::B10G11R11_UFLOAT_PACK32;
+const SSAO_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
+
+#[inline]
+fn ssao_dimensions(w: u32, h: u32) -> (u32, u32) {
+    // Half-res up to 1440p (960x540 at 1080p, 1280x720 at 1440p), capped at 1280x720 for 4K+.
+    // Low-frequency bilateral contact AO upscales cleanly while cutting 4K SSAO bandwidth 4.5x.
+    ((w / 2).clamp(1, 1280), (h / 2).clamp(1, 720))
+}
+
+#[inline]
+fn water_depth_dimensions(w: u32, h: u32) -> (u32, u32) {
+    // Keep full native resolution up to 1440p; above 1440p (4K+), use half-res (1920x1080)
+    // to cut 128-bit R32G32B32A32_SFLOAT snapshot bandwidth 4x (132 MB -> 33 MB at 4K).
+    if w > 2560 || h > 1440 {
+        ((w / 2).max(1), (h / 2).max(1))
+    } else {
+        (w.max(1), h.max(1))
+    }
+}
 
 const SLOTS_PER_FRAME: usize = 16;
 
@@ -38,6 +57,7 @@ struct PostParams {
 @group(0) @binding(1) var t_src1: texture_2d<f32>;
 @group(0) @binding(2) var s_samp: sampler;
 @group(0) @binding(3) var<uniform> u: PostParams;
+@group(0) @binding(4) var t_src2: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -292,7 +312,8 @@ fn aces_curve(x: vec3<f32>) -> vec3<f32> {
 fn filmic_tonemap_hdr(hdr: vec3<f32>) -> vec3<f32> {
     let lin = pow(max(hdr, vec3<f32>(0.0)), vec3<f32>(2.2));
     let mapped = aces_curve(lin * 1.12);
-    let white_scale = vec3<f32>(1.0) / aces_curve(vec3<f32>(1.12));
+    // Exact precomputed 1.0 / aces_curve(1.12).
+    let white_scale = vec3<f32>(1.20955934);
     let srgb = pow(clamp(mapped * white_scale, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
     let soft = hdr / (vec3<f32>(1.0) + max(hdr - vec3<f32>(0.85), vec3<f32>(0.0)) * 0.55);
     return clamp(mix(soft, srgb, 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -644,31 +665,45 @@ fn fs_smaa_blend(in: VsOut) -> @location(0) vec4<f32> {
 
     // Neighborhood weights: a.x = right, a.y = bottom, a.z = left, a.w = top.
     let a = vec4<f32>(w_right, w_down, w_cur.z, w_cur.x);
+    var out_col: vec4<f32>;
     if (dot(a, vec4<f32>(1.0)) < 0.0001) {
-        return textureSampleLevel(t_src0, s_samp, in.uv, 0.0);
-    }
-
-    let horiz = max(a.x, a.z) > max(a.y, a.w);
-    var blend_uv0 = in.uv;
-    var blend_uv1 = in.uv;
-    var blend_w = vec2<f32>(0.0);
-
-    if (horiz) {
-        blend_uv0 = in.uv + vec2<f32>(a.x * texel.x, 0.0);
-        blend_uv1 = in.uv - vec2<f32>(a.z * texel.x, 0.0);
-        blend_w = vec2<f32>(a.x, a.z);
+        out_col = textureSampleLevel(t_src0, s_samp, in.uv, 0.0);
     } else {
-        blend_uv0 = in.uv + vec2<f32>(0.0, a.y * texel.y);
-        blend_uv1 = in.uv - vec2<f32>(0.0, a.w * texel.y);
-        blend_w = vec2<f32>(a.y, a.w);
+        let horiz = max(a.x, a.z) > max(a.y, a.w);
+        var blend_uv0 = in.uv;
+        var blend_uv1 = in.uv;
+        var blend_w = vec2<f32>(0.0);
+
+        if (horiz) {
+            blend_uv0 = in.uv + vec2<f32>(a.x * texel.x, 0.0);
+            blend_uv1 = in.uv - vec2<f32>(a.z * texel.x, 0.0);
+            blend_w = vec2<f32>(a.x, a.z);
+        } else {
+            blend_uv0 = in.uv + vec2<f32>(0.0, a.y * texel.y);
+            blend_uv1 = in.uv - vec2<f32>(0.0, a.w * texel.y);
+            blend_w = vec2<f32>(a.y, a.w);
+        }
+
+        let w_sum = max(blend_w.x + blend_w.y, 0.0001);
+        blend_w = blend_w / w_sum;
+
+        let c0 = textureSampleLevel(t_src0, s_samp, blend_uv0, 0.0);
+        let c1 = textureSampleLevel(t_src0, s_samp, blend_uv1, 0.0);
+        out_col = c0 * blend_w.x + c1 * blend_w.y;
     }
 
-    let w_sum = max(blend_w.x + blend_w.y, 0.0001);
-    blend_w = blend_w / w_sum;
-
-    let c0 = textureSampleLevel(t_src0, s_samp, blend_uv0, 0.0);
-    let c1 = textureSampleLevel(t_src0, s_samp, blend_uv1, 0.0);
-    return c0 * blend_w.x + c1 * blend_w.y;
+    // Fused SSAO application: eliminates a full-res HDR read-modify-write pass when SMAA is active.
+    let split_x = u.params0.y;
+    if (u.params1.x > 0.5 && (split_x <= 0.0 || in.uv.x >= split_x)) {
+        let ao = clamp(textureSampleLevel(t_src2, s_samp, in.uv, 0.0).r, 0.40, 1.0);
+        let ao_rgb = clamp(
+            mix(vec3<f32>(ao * 0.98, ao * 0.99, ao * 1.02), vec3<f32>(1.0), 0.12),
+            vec3<f32>(0.42),
+            vec3<f32>(1.0)
+        );
+        out_col = vec4<f32>(out_col.rgb * ao_rgb, out_col.a);
+    }
+    return out_col;
 }
 "#;
 
@@ -750,8 +785,8 @@ struct SceneDescriptorSets {
     smaa_blend: vk::DescriptorSet,
 }
 
-/// Manages the Vulkan 1.3 HDR scene target (`R16G16B16A16_SFLOAT`), optional 4x MSAA scene+depth targets,
-/// half-res bilateral SSAO buffers, 3-pass SMAA 1x buffers, quarter-res bloom ping-pong buffers, and composite pass.
+/// Manages the Vulkan 1.3 HDR scene target (`B10G11R11_UFLOAT_PACK32`), optional MSAA scene+depth targets,
+/// half-res bilateral SSAO buffers (`R16G16_SFLOAT`), 3-pass SMAA 1x buffers, quarter-res bloom ping-pong buffers, and composite pass.
 pub struct PostProcessPipeline {
     // SMAA reads one HDR attachment and writes the other. The result becomes the
     // scene attachment for UI and for the next frame, preserving attachment loads.
@@ -823,8 +858,8 @@ impl PostProcessPipeline {
         let h = height.max(1);
         let bw = (w / 4).max(1);
         let bh = (h / 4).max(1);
-        let sw = (w / 2).max(1);
-        let sh = (h / 2).max(1);
+        let (sw, sh) = ssao_dimensions(w, h);
+        let (wdw, wdh) = water_depth_dimensions(w, h);
 
         // Prefer full 32-bit float RGBA for `water_depth` so linearized seabed view-Z (~500..2000)
         // never quantizes into f16 (~0.5-unit) horizontal beach stair-steps.
@@ -841,7 +876,7 @@ impl PostProcessPipeline {
             if props.optimal_tiling_features.contains(needed) {
                 candidate
             } else {
-                HDR_FORMAT
+                vk::Format::R16G16B16A16_SFLOAT
             }
         };
 
@@ -876,9 +911,9 @@ impl PostProcessPipeline {
         let bloom_b = ImageTarget::new(ctx, "zhr_bloom_b", bw, bh)?;
         let ui_backdrop = ImageTarget::new(ctx, "zhr_ui_backdrop", bw, bh)?;
         let water_depth =
-            ImageTarget::new_with_format(ctx, "zhr_water_snapshot", w, h, water_depth_format)?;
-        let ssao_a = ImageTarget::new(ctx, "zhr_ssao_a", sw, sh)?;
-        let ssao_b = ImageTarget::new(ctx, "zhr_ssao_b", sw, sh)?;
+            ImageTarget::new_with_format(ctx, "zhr_water_snapshot", wdw, wdh, water_depth_format)?;
+        let ssao_a = ImageTarget::new_with_format(ctx, "zhr_ssao_a", sw, sh, SSAO_FORMAT)?;
+        let ssao_b = ImageTarget::new_with_format(ctx, "zhr_ssao_b", sw, sh, SSAO_FORMAT)?;
         let smaa_edges =
             ImageTarget::new_with_format(ctx, "zhr_smaa_edges", w, h, vk::Format::R8G8_UNORM)?;
         let smaa_weights = ImageTarget::new_with_format(
@@ -945,6 +980,11 @@ impl PostProcessPipeline {
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: `device` is valid.
@@ -962,7 +1002,7 @@ impl PostProcessPipeline {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: SET_COUNT * 2,
+                descriptor_count: SET_COUNT * 3,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -1117,7 +1157,7 @@ impl PostProcessPipeline {
             vs_module,
             fs_ssao_raw_module,
             c"fs_ssao_raw",
-            HDR_FORMAT,
+            SSAO_FORMAT,
             false,
         )?;
         let ssao_blur_pipeline = create_fullscreen_pipeline(
@@ -1126,7 +1166,7 @@ impl PostProcessPipeline {
             vs_module,
             fs_ssao_blur_module,
             c"fs_ssao_blur",
-            HDR_FORMAT,
+            SSAO_FORMAT,
             false,
         )?;
         let ssao_apply_pipeline = create_fullscreen_pipeline(
@@ -1284,8 +1324,8 @@ impl PostProcessPipeline {
         let h = height.max(1);
         let bw = (w / 4).max(1);
         let bh = (h / 4).max(1);
-        let sw = (w / 2).max(1);
-        let sh = (h / 2).max(1);
+        let (sw, sh) = ssao_dimensions(w, h);
+        let (wdw, wdh) = water_depth_dimensions(w, h);
 
         let new_hdr = ImageTarget::new(ctx, "zhr_hdr_scene", w, h)?;
         let (new_hdr_msaa, new_depth_msaa) = if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
@@ -1316,10 +1356,15 @@ impl PostProcessPipeline {
         let new_ba = ImageTarget::new(ctx, "zhr_bloom_a", bw, bh)?;
         let new_bb = ImageTarget::new(ctx, "zhr_bloom_b", bw, bh)?;
         let new_ui = ImageTarget::new(ctx, "zhr_ui_backdrop", bw, bh)?;
-        let new_wd =
-            ImageTarget::new_with_format(ctx, "zhr_water_snapshot", w, h, self.water_depth_format)?;
-        let new_sa = ImageTarget::new(ctx, "zhr_ssao_a", sw, sh)?;
-        let new_sb = ImageTarget::new(ctx, "zhr_ssao_b", sw, sh)?;
+        let new_wd = ImageTarget::new_with_format(
+            ctx,
+            "zhr_water_snapshot",
+            wdw,
+            wdh,
+            self.water_depth_format,
+        )?;
+        let new_sa = ImageTarget::new_with_format(ctx, "zhr_ssao_a", sw, sh, SSAO_FORMAT)?;
+        let new_sb = ImageTarget::new_with_format(ctx, "zhr_ssao_b", sw, sh, SSAO_FORMAT)?;
         let new_se =
             ImageTarget::new_with_format(ctx, "zhr_smaa_edges", w, h, vk::Format::R8G8_UNORM)?;
         let new_sw = ImageTarget::new_with_format(
@@ -1402,12 +1447,16 @@ impl PostProcessPipeline {
                          view0: vk::ImageView,
                          layout0: vk::ImageLayout,
                          view1: vk::ImageView,
+                         view2: vk::ImageView,
                          sampler: vk::Sampler| {
             let img0 = [vk::DescriptorImageInfo::default()
                 .image_view(view0)
                 .image_layout(layout0)];
             let img1 = [vk::DescriptorImageInfo::default()
                 .image_view(view1)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img2 = [vk::DescriptorImageInfo::default()
+                .image_view(view2)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let samp = [vk::DescriptorImageInfo::default().sampler(sampler)];
             let ubo = [vk::DescriptorBufferInfo::default()
@@ -1435,6 +1484,11 @@ impl PostProcessPipeline {
                     .dst_binding(3)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                     .buffer_info(&ubo),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&img2),
             ];
             // SAFETY: Descriptor sets, views, sampler, and UBO belong to `device`.
             unsafe { device.update_descriptor_sets(&writes, &[]) };
@@ -1442,12 +1496,14 @@ impl PostProcessPipeline {
 
         let sro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let dsro = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        let dummy = self.bloom_a.view;
 
         write_set(
             self.set_blur_h,
             self.bloom_a.view,
             sro,
             self.bloom_a.view,
+            dummy,
             self.linear_sampler,
         );
         write_set(
@@ -1455,43 +1511,49 @@ impl PostProcessPipeline {
             self.bloom_b.view,
             sro,
             self.bloom_b.view,
+            dummy,
             self.linear_sampler,
         );
 
-        // SSAO passes: bind bloom_a (always in SHADER_READ_ONLY_OPTIMAL during SSAO) as dummy t_src1.
+        // SSAO passes: bind bloom_a (always in SHADER_READ_ONLY_OPTIMAL during SSAO) as dummy.
         write_set(
             self.set_ssao_raw,
             self.depth_sample_view,
             dsro,
-            self.bloom_a.view,
+            dummy,
+            dummy,
             self.nearest_sampler,
         );
         write_set(
             self.set_ssao_blur_h,
             self.ssao_a.view,
             sro,
-            self.bloom_a.view,
+            dummy,
+            dummy,
             self.linear_sampler,
         );
         write_set(
             self.set_ssao_blur_v,
             self.ssao_b.view,
             sro,
-            self.bloom_a.view,
+            dummy,
+            dummy,
             self.linear_sampler,
         );
         write_set(
             self.set_ssao_apply,
             self.ssao_a.view,
             sro,
-            self.bloom_a.view,
+            dummy,
+            dummy,
             self.linear_sampler,
         );
         write_set(
             self.set_smaa_weights,
             self.smaa_edges.view,
             sro,
-            self.bloom_a.view,
+            dummy,
+            dummy,
             self.linear_sampler,
         );
 
@@ -1502,6 +1564,7 @@ impl PostProcessPipeline {
                 image.view,
                 sro,
                 self.bloom_a.view,
+                dummy,
                 self.linear_sampler,
             );
             write_set(
@@ -1509,6 +1572,7 @@ impl PostProcessPipeline {
                 image.view,
                 sro,
                 self.bloom_a.view,
+                dummy,
                 self.linear_sampler,
             );
             write_set(
@@ -1516,13 +1580,15 @@ impl PostProcessPipeline {
                 self.depth_sample_view,
                 dsro,
                 image.view,
+                dummy,
                 self.nearest_sampler,
             );
             write_set(
                 sets.smaa_edges,
                 image.view,
                 sro,
-                self.bloom_a.view,
+                dummy,
+                dummy,
                 self.nearest_sampler,
             );
             write_set(
@@ -1530,6 +1596,7 @@ impl PostProcessPipeline {
                 image.view,
                 sro,
                 self.smaa_weights.view,
+                self.ssao_a.view,
                 self.linear_sampler,
             );
         }
@@ -1539,6 +1606,7 @@ impl PostProcessPipeline {
     /// (before 2D HUD/UI draws on top, so fonts & icons remain 100% razor-sharp while alpha-tested
     /// fences, barbed wire, palm fronds, shadows, and specular edges are smoothed with zero blur).
     /// Leaves the input shader-readable and the output ready for attachment loads.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_smaa(
         &mut self,
         device: &ash::Device,
@@ -1546,6 +1614,7 @@ impl PostProcessPipeline {
         frame_slot: usize,
         scene: usize,
         settings: GraphicsSettings,
+        apply_ssao: bool,
     ) -> Result<()> {
         let split_x_uv = if settings.mode == GraphicsMode::SplitScreen {
             0.5
@@ -1572,7 +1641,7 @@ impl PostProcessPipeline {
         };
         let p_blend = PostParams {
             params0: [1.0, split_x_uv, inv_w, inv_h],
-            params1: [0.0; 4],
+            params1: [if apply_ssao { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             params2: [0.0; 4],
         };
         self.params_ubo
@@ -1703,9 +1772,10 @@ impl PostProcessPipeline {
         Ok(())
     }
 
-    /// Computes half-res depth-based bilateral SSAO and multiplies it directly into `hdr_scene`.
-    /// Must be called outside dynamic rendering while `hdr_scene` is in `COLOR_ATTACHMENT_OPTIMAL`
-    /// and `depth_image` is in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`. Leaves both images in those same layouts.
+    /// Computes half-res depth-based bilateral SSAO (`ssao_a`), and when `apply_to_scene` is true
+    /// multiplies it directly into `hdr_scene`. When `apply_to_scene` is false, leaves `ssao_a` in
+    /// `SHADER_READ_ONLY_OPTIMAL` so `apply_smaa`'s blend pass can fuse SSAO without a full-res RMW.
+    /// Returns `Ok(true)` if SSAO was computed, `Ok(false)` if skipped (Classic / non-perspective).
     #[allow(clippy::too_many_arguments)]
     pub fn apply_ssao(
         &mut self,
@@ -1717,9 +1787,10 @@ impl PostProcessPipeline {
         depth_format: vk::Format,
         proj: Mat4,
         settings: GraphicsSettings,
-    ) -> Result<()> {
+        apply_to_scene: bool,
+    ) -> Result<bool> {
         if settings.mode == GraphicsMode::Classic || !settings.pbr_lighting {
-            return Ok(());
+            return Ok(false);
         }
         // Only run SSAO for perspective 3D projections (m32 != 0 and m23 != 0).
         let cols = proj.to_cols_array_2d();
@@ -1729,7 +1800,7 @@ impl PostProcessPipeline {
         let m23 = cols[2][3];
         let m32 = cols[3][2];
         if m00.abs() < 1e-4 || m11.abs() < 1e-4 || m32.abs() < 1e-5 || m23.abs() < 1e-5 {
-            return Ok(());
+            return Ok(false);
         }
         // Normalize by m23 so `depth_to_view_z` is exact for both RH (m23=-1) and LH (m23=+1).
         let m22_eff = m22 / m23;
@@ -1905,52 +1976,16 @@ impl PostProcessPipeline {
             false,
         );
 
-        // Pass 4: Multiply smooth SSAO directly into hdr_scene (load_op = LOAD, DST_COLOR * ZERO).
-        cmd_barriers(
-            device,
-            cmd,
-            &[
-                color_barrier(
-                    self.ssao_a.image,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                ),
-                color_barrier(
-                    self.hdr_scene[scene].image,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                ),
-            ],
+        let ssao_to_read = color_barrier(
+            self.ssao_a.image,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        let hdr_extent = vk::Extent2D {
-            width: self.hdr_scene[scene].width,
-            height: self.hdr_scene[scene].height,
-        };
-        draw_fullscreen_pass(
-            device,
-            cmd,
-            self.hdr_scene[scene].view,
-            hdr_extent,
-            self.ssao_apply_pipeline,
-            self.pipeline_layout,
-            self.set_ssao_apply,
-            off_apply,
-            true,
-        );
-
-        // Transition depth back -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL for remaining passes / next frame.
-        cmd_depth_barrier(
-            device,
-            cmd,
+        let depth_to_att = depth_barrier(
             depth_image,
             depth_aspect,
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
@@ -1965,7 +2000,47 @@ impl PostProcessPipeline {
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         );
 
-        Ok(())
+        if apply_to_scene {
+            // Pass 4: Multiply smooth SSAO directly into hdr_scene (load_op = LOAD, DST_COLOR * ZERO).
+            cmd_barriers(
+                device,
+                cmd,
+                &[
+                    ssao_to_read,
+                    color_barrier(
+                        self.hdr_scene[scene].image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                    depth_to_att,
+                ],
+            );
+            let hdr_extent = vk::Extent2D {
+                width: self.hdr_scene[scene].width,
+                height: self.hdr_scene[scene].height,
+            };
+            draw_fullscreen_pass(
+                device,
+                cmd,
+                self.hdr_scene[scene].view,
+                hdr_extent,
+                self.ssao_apply_pipeline,
+                self.pipeline_layout,
+                self.set_ssao_apply,
+                off_apply,
+                true,
+            );
+        } else {
+            // Fused path: leave `ssao_a` shader-readable for `fs_smaa_blend` and restore depth.
+            cmd_barriers(device, cmd, &[ssao_to_read, depth_to_att]);
+        }
+
+        Ok(true)
     }
 
     /// Snapshots the opaque pre-water `hdr_scene` (RGB) and linearized view-space depth (A) into
@@ -2778,25 +2853,6 @@ fn cmd_barrier(
 ) {
     let barrier = [color_barrier(
         image, src_stage, src_access, dst_stage, dst_access, old_layout, new_layout,
-    )];
-    cmd_barriers(device, cmd, &barrier);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_depth_barrier(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    aspect: vk::ImageAspectFlags,
-    src_stage: vk::PipelineStageFlags2,
-    src_access: vk::AccessFlags2,
-    dst_stage: vk::PipelineStageFlags2,
-    dst_access: vk::AccessFlags2,
-    old_layout: vk::ImageLayout,
-    new_layout: vk::ImageLayout,
-) {
-    let barrier = [depth_barrier(
-        image, aspect, src_stage, src_access, dst_stage, dst_access, old_layout, new_layout,
     )];
     cmd_barriers(device, cmd, &barrier);
 }
