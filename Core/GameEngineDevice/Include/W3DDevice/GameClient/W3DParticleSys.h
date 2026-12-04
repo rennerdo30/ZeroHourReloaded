@@ -73,6 +73,9 @@ private:
 	AABoxClass m_currentBoundingBox;
 
 	ShaderClass m_batchShader;									///< the shader used for batched particle draws
+#ifdef ZHR_USE_VULKAN
+	ParticleSystemInfo::ParticleShaderType m_batchShaderType;	///< shader type for Vulkan volumetric particle hint
+#endif
 	Bool m_readyToRender;											///< if true, it is OK to render
 	ParticleSystemInfo::ParticleAlignmentType m_batchParticleAlignment;
 };

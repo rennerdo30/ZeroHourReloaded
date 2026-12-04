@@ -74,7 +74,15 @@ static Bool canUseTextureAtlas(const ParticleSystem& system)
 
 static Bool usesSharedBlendMode(ParticleSystemInfo::ParticleShaderType shaderType, Bool useTextureAtlas)
 {
+#ifdef ZHR_USE_VULKAN
+	// Keep ALPHA (volumetric smoke hint 5u) and ADDITIVE (volumetric fire hint 6u) in distinct non-premultiplied
+	// hardware blend batches while still sharing upstream's texture atlas for cross-texture particle batching.
+	(void)shaderType;
+	(void)useTextureAtlas;
+	return FALSE;
+#else
 	return useTextureAtlas && (shaderType == ParticleSystemInfo::ALPHA || shaderType == ParticleSystemInfo::ADDITIVE);
+#endif
 }
 
 static ShaderClass getParticleShader(ParticleSystemInfo::ParticleShaderType shaderType, Bool sharedBlend)
@@ -122,6 +130,9 @@ static Vector4 getVertexColor(const RGBColor& color, Real alpha, ParticleSystemI
 W3DParticleSystemManager::W3DParticleSystemManager()
 {
 	m_batchParticleAlignment = ParticleSystemInfo::PARTICLE_ALIGNMENT_BILLBOARD;
+#ifdef ZHR_USE_VULKAN
+	m_batchShaderType = ParticleSystemInfo::INVALID_SHADER;
+#endif
 
 	m_pointGroup = nullptr;
 	m_streakLine = nullptr;
@@ -309,7 +320,12 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 		Bool useTextureAtlas = FALSE;
 		if (canUseTextureAtlas(*sys) && texture.Peek() != nullptr)
 		{
-			const TextureAtlasClass::TextureLocation location = m_textureAtlas->Find_Or_Insert(*texture.Peek(), shaderType == ParticleSystemInfo::ALPHA);
+#ifdef ZHR_USE_VULKAN
+			const bool premultiplyAtlas = false;
+#else
+			const bool premultiplyAtlas = (shaderType == ParticleSystemInfo::ALPHA);
+#endif
+			const TextureAtlasClass::TextureLocation location = m_textureAtlas->Find_Or_Insert(*texture.Peek(), premultiplyAtlas);
 			if (location.page != nullptr)
 			{
 				texture = location.page;
@@ -514,6 +530,9 @@ Bool W3DParticleSystemManager::finishedBatch(const ParticleSystem& system, const
 {
 	return texture.Peek() != m_batchTexture.Peek() ||
 		shader.Get_Bits() != m_batchShader.Get_Bits() ||
+#ifdef ZHR_USE_VULKAN
+		system.getShaderType() != m_batchShaderType ||
+#endif
 		system.getParticleAlignment() != m_batchParticleAlignment;
 }
 
@@ -521,6 +540,9 @@ void W3DParticleSystemManager::initializeBatch(const ParticleSystem& system, con
 {
 	m_batchTexture = texture;
 	m_batchShader = shader;
+#ifdef ZHR_USE_VULKAN
+	m_batchShaderType = system.getShaderType();
+#endif
 	m_batchParticleAlignment = system.getParticleAlignment();
 }
 
@@ -562,4 +584,7 @@ void W3DParticleSystemManager::flushParticleBatch(RenderInfoClass& rinfo, Unsign
 	m_batchTexture.Clear();
 	m_batchParticleAlignment = ParticleSystemInfo::PARTICLE_ALIGNMENT_BILLBOARD;
 	m_batchShader = ShaderClass();
+#ifdef ZHR_USE_VULKAN
+	m_batchShaderType = ParticleSystemInfo::INVALID_SHADER;
+#endif
 }
