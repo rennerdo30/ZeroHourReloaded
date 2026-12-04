@@ -22,6 +22,7 @@
 
 class Object;
 class PathfindCellList;
+class PathfindOpenList;
 
 typedef UnsignedShort zoneStorageType;
 
@@ -37,6 +38,7 @@ typedef UnsignedShort zoneStorageType;
  */
 class PathfindCell
 {
+	friend class PathfindOpenList;
 public:
 
 	enum CellType
@@ -94,17 +96,11 @@ public:
 	void forwardInsertionSortRetailCompatible(PathfindCellList& list);
 #endif
 
-	// Forward insertion sort, in ascending cost order
-	void forwardInsertionSort(PathfindCellList& list);
-
-	// Reverse insertion sort, in ascending cost order
-	void reverseInsertionSort(PathfindCellList& list);
-
 	/// put self on "open" list in ascending cost order
-	void putOnSortedOpenList( PathfindCellList &list );
+	void putOnSortedOpenList( PathfindOpenList &list );
 
 	/// remove self from "open" list
-	void removeFromOpenList( PathfindCellList &list );
+	void removeFromOpenList( PathfindOpenList &list );
 
 	/// put self on "closed" list, return new list
 	void putOnClosedList( PathfindCellList &list );
@@ -115,8 +111,8 @@ public:
 	/// remove all cells from closed list.
 	static Int releaseClosedList( PathfindCellList &list );
 
-	/// remove all cells from closed list.
-	static Int releaseOpenList( PathfindCellList &list );
+	/// remove all cells from open list.
+	static Int releaseOpenList( PathfindOpenList &list );
 
 	PathfindCell *getNextOpen() {return m_info->m_nextOpen?m_info->m_nextOpen->m_cell: nullptr;}
 	PathfindCell *getPrevOpen() {return m_info->m_prevOpen?m_info->m_prevOpen->m_cell: nullptr;}
@@ -131,8 +127,6 @@ public:
 	Bool getClosed() const {return m_info->m_closed;}
 	UnsignedInt getCostSoFar() const {return m_info->m_costSoFar;}
 	UnsignedInt getTotalCost() const {return m_info->m_totalCost;}
-
-	UnsignedInt getTotalCostDifference(PathfindCell& other) const;
 
 	void setCostSoFar(UnsignedInt cost) { if( m_info ) m_info->m_costSoFar = cost;}
 	void setTotalCost(UnsignedInt cost) { if( m_info ) m_info->m_totalCost = cost;}

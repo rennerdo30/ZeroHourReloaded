@@ -57,6 +57,7 @@
 #include "WW3D2/Renderer.h"
 #include "WW3D2/scene.h"
 #include "GameLogic/TerrainLogic.h"
+#include "GameLogic/GameLogic.h"
 #include "GameLogic/Object.h"
 #include "GameClient/Drawable.h"
 
@@ -833,65 +834,90 @@ Try improving the fit to vertical surfaces like cliffs.
 	//check if there is anything to draw and fill vertex buffer
 	if (m_edgesToFlush >= 2)
 	{
-		DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexBuffer);
-		VertexFormatXYZDUV1 *verts = (VertexFormatXYZDUV1*)lockVtxBuffer.Get_Vertex_Array();
-		trackStartIndex=0;
-
-		mod=m_usedModules;
-		//Fill our vertex buffer with all the tracks
-		while( mod )
+		// Tracks only mutate on 30 Hz GameLogic ticks or when visible set/lighting changes.
+		static UnsignedInt64 s_lastTrackSig = 0;
+		static UnsignedInt s_lastTrackLogicFrame = 0xFFFFFFFFu;
+		static DX8VertexBufferClass* s_lastTrackVB = nullptr;
+		const UnsignedInt curLogicFrame = TheGameLogic ? TheGameLogic->getFrame() : 0u;
+		UnsignedInt64 sig = static_cast<UnsignedInt64>(static_cast<UnsignedInt>(diffuseLight));
+		sig = (sig ^ static_cast<UnsignedInt64>(m_edgesToFlush)) * 1099511628211ULL;
+		for (TerrainTracksRenderObjClass* scan = m_usedModules; scan; scan = scan->m_nextSystem)
 		{
-			Int i,index;
-			Vector3 *endPoint;
-			Vector2 *endPointUV;
-
-			if (mod->m_activeEdgeCount >= 2 && mod->Is_Really_Visible())
+			if (scan->m_activeEdgeCount >= 2 && scan->Is_Really_Visible())
 			{
-				for (i=0,index=mod->m_bottomIndex; i<mod->m_activeEdgeCount; i++,index++)
-				{
-					if (index >= m_maxTankTrackEdges)
-						index=0;
-
-					endPoint=&mod->m_edges[index].endPointPos[0];	//left endpoint
-					endPointUV=&mod->m_edges[index].endPointUV[0];
-
-					distanceFade=1.0f;
-
-					if ((mod->m_activeEdgeCount -1 -i) >= m_maxTankTrackOpaqueEdges)// && i < (MAX_PER_TRACK_EDGE_COUNT-FORCE_FADE_AT_EDGE))
-					{
-						//we're getting close to the limit on the number of track pieces allowed
-						//so force it to fade out.
-						distanceFade=1.0f-(float)((mod->m_activeEdgeCount -i)-m_maxTankTrackOpaqueEdges)/numFadedEdges;
-					}
-
-					distanceFade *= mod->m_edges[index].alpha;	//adjust fade with distance from start of track
-
-					verts->x=endPoint->X;
-					verts->y=endPoint->Y;
-					verts->z=endPoint->Z;
-
-					verts->u1=endPointUV->X;
-					verts->v1=endPointUV->Y;
-
-					//fade the alpha channel with distance
-					verts->diffuse=diffuseLight | ( REAL_TO_INT(distanceFade*255.0f) <<24);
-					verts++;
-
-					endPoint=&mod->m_edges[index].endPointPos[1];	//right endpoint
-					endPointUV=&mod->m_edges[index].endPointUV[1];
-
-					verts->x=endPoint->X;
-					verts->y=endPoint->Y;
-					verts->z=endPoint->Z;
-
-					verts->u1=endPointUV->X;
-					verts->v1=endPointUV->Y;			///@todo: Add diffuse lighting.
-
-					verts->diffuse=diffuseLight | ( REAL_TO_INT(distanceFade*255.0f) <<24);
-					verts++;
-				}
+				sig ^= reinterpret_cast<uintptr_t>(scan);
+				sig *= 1099511628211ULL;
+				sig ^= (static_cast<UnsignedInt64>(scan->m_bottomIndex) << 32) ^
+					(static_cast<UnsignedInt64>(scan->m_activeEdgeCount) << 16) ^
+					static_cast<UnsignedInt64>(scan->m_totalEdgesAdded);
+				sig *= 1099511628211ULL;
 			}
-			mod = mod->m_nextSystem;
+		}
+		if (s_lastTrackVB != m_vertexBuffer || s_lastTrackLogicFrame != curLogicFrame || s_lastTrackSig != sig)
+		{
+			s_lastTrackVB = m_vertexBuffer;
+			s_lastTrackLogicFrame = curLogicFrame;
+			s_lastTrackSig = sig;
+			DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexBuffer);
+			VertexFormatXYZDUV1 *verts = (VertexFormatXYZDUV1*)lockVtxBuffer.Get_Vertex_Array();
+			trackStartIndex=0;
+
+			mod=m_usedModules;
+			//Fill our vertex buffer with all the tracks
+			while( mod )
+			{
+				Int i,index;
+				Vector3 *endPoint;
+				Vector2 *endPointUV;
+
+				if (mod->m_activeEdgeCount >= 2 && mod->Is_Really_Visible())
+				{
+					for (i=0,index=mod->m_bottomIndex; i<mod->m_activeEdgeCount; i++,index++)
+					{
+						if (index >= m_maxTankTrackEdges)
+							index=0;
+
+						endPoint=&mod->m_edges[index].endPointPos[0];	//left endpoint
+						endPointUV=&mod->m_edges[index].endPointUV[0];
+
+						distanceFade=1.0f;
+
+						if ((mod->m_activeEdgeCount -1 -i) >= m_maxTankTrackOpaqueEdges)// && i < (MAX_PER_TRACK_EDGE_COUNT-FORCE_FADE_AT_EDGE))
+						{
+							//we're getting close to the limit on the number of track pieces allowed
+							//so force it to fade out.
+							distanceFade=1.0f-(float)((mod->m_activeEdgeCount -i)-m_maxTankTrackOpaqueEdges)/numFadedEdges;
+						}
+
+						distanceFade *= mod->m_edges[index].alpha;	//adjust fade with distance from start of track
+
+						verts->x=endPoint->X;
+						verts->y=endPoint->Y;
+						verts->z=endPoint->Z;
+
+						verts->u1=endPointUV->X;
+						verts->v1=endPointUV->Y;
+
+						//fade the alpha channel with distance
+						verts->diffuse=diffuseLight | ( REAL_TO_INT(distanceFade*255.0f) <<24);
+						verts++;
+
+						endPoint=&mod->m_edges[index].endPointPos[1];	//right endpoint
+						endPointUV=&mod->m_edges[index].endPointUV[1];
+
+						verts->x=endPoint->X;
+						verts->y=endPoint->Y;
+						verts->z=endPoint->Z;
+
+						verts->u1=endPointUV->X;
+						verts->v1=endPointUV->Y;			///@todo: Add diffuse lighting.
+
+						verts->diffuse=diffuseLight | ( REAL_TO_INT(distanceFade*255.0f) <<24);
+						verts++;
+					}
+				}
+				mod = mod->m_nextSystem;
+			}
 		}
 	}
 

@@ -92,7 +92,8 @@ public:
 	** Accessors
 	*/
 	const Vector3 &	Get_Equivalent_Ambient() const			{ return OutputAmbient; }
-	void Set_Output_Ambient(Vector3& oa) { OutputAmbient = oa; }
+	void Set_Output_Ambient(Vector3& oa) { OutputAmbient = oa; m_preRenderStamp = 0; }
+	unsigned long long Get_Pre_Render_Stamp() const			{ return m_preRenderStamp; }
 	int					Get_Light_Count() const					{ return LightCount; }
 	const Vector3 &	Get_Light_Direction(int i)	const				{ return InputLights[i].Direction; }
 	const Vector3 &	Get_Light_Diffuse(int i) const				{ return InputLights[i].Diffuse; }
@@ -167,6 +168,7 @@ protected:
 
 	Vector3				OutputAmbient;					// scene ambient + lights' ambients
 	OutputLightStruct	OutputLights[MAX_LIGHTS];	// output lights
+	unsigned long long	m_preRenderStamp;				// monotonic stamp bumped in Pre_Render_Update for DX8Wrapper dedup
 
 	InputLightStruct 	FillLight;						// Used to store the calculated fill light
 	float					FillIntensity;					// Used to determine how strong the fill light should be

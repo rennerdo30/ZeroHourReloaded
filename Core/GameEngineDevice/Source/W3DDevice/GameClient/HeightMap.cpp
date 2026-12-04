@@ -93,9 +93,12 @@
 #ifdef ZHR_USE_VULKAN
 #include <zhr_ffi.h>
 #include <cstdint>
+#include <cstring>
+#include "GameLogic/GameLogic.h"
 extern "C" void zhr_vk_set_terrain_heightmap(
 	const uint8_t* data, int32_t width, int32_t height, int32_t border, float xy_factor, float height_scale);
 extern "C" void zhr_vk_set_terrain_pass_active(bool active);
+extern "C" void zhr_bridge_set_material_hint(uint32_t hint);
 #endif
 
 
@@ -131,6 +134,14 @@ static ShaderClass detailOpaqueShader(SC_DETAIL_BLEND);
 void HeightMapRenderObjClass::freeIndexVertexBuffers()
 {
 	REF_PTR_RELEASE(m_indexBuffer);
+	REF_PTR_RELEASE(m_extraBlendVB);
+	REF_PTR_RELEASE(m_extraBlendIB);
+	m_extraBlendVBCapacity = 0;
+	m_extraBlendVertexCount = 0;
+	m_extraBlendIndexCount = 0;
+	m_extraBlendCachedMap = nullptr;
+	++m_extraBlendGeneration;
+	m_lastDynaLightHashValid = false;
 
 	if (m_vertexBufferTiles) {
 		for (int i=0; i<m_numVertexBufferTiles; i++)
@@ -989,6 +1000,8 @@ Int HeightMapRenderObjClass::updateBlock(Int x0, Int y0, Int x1, Int y1,  WorldH
 	DEBUG_ASSERTCRASH(y0<=y1, ("HeightMapRenderObjClass::UpdateBlock parameters have inside-out rectangle (on Y)."));
 #endif
 	Invalidate_Cached_Bounding_Volumes();
+	++m_extraBlendGeneration;
+	m_lastDynaLightHashValid = false;
 	if (pMap && m_treeBuffer != nullptr) {
 		REF_PTR_SET(m_stageZeroTexture, pMap->getTerrainTexture());
 		REF_PTR_SET(m_stageOneTexture, pMap->getAlphaTerrainTexture());
@@ -1069,7 +1082,22 @@ m_numVBTilesX(0),
 m_numVBTilesY(0),
 m_numVertexBufferTiles(0),
 m_numBlockColumnsInLastVB(0),
-m_numBlockRowsInLastVB(0)
+m_numBlockRowsInLastVB(0),
+m_extraBlendVB(nullptr),
+m_extraBlendIB(nullptr),
+m_extraBlendVBCapacity(0),
+m_extraBlendVertexCount(0),
+m_extraBlendIndexCount(0),
+m_extraBlendCachedStartX(0),
+m_extraBlendCachedStartY(0),
+m_extraBlendCachedEdgeX(0),
+m_extraBlendCachedEdgeY(0),
+m_extraBlendCachedCount(-1),
+m_extraBlendGeneration(1),
+m_extraBlendCachedGeneration(0),
+m_extraBlendCachedMap(nullptr),
+m_lastDynaLightHash(0),
+m_lastDynaLightHashValid(false)
 {
 	TheHeightMap = this;
 }
@@ -1391,17 +1419,32 @@ void HeightMapRenderObjClass::On_Frame_Update()
 
 	Int numDynaLights=0;
 	W3DDynamicLight *enabledLights[MAX_ENABLED_DYNAMIC_LIGHTS];
+	Bool anyLightTransition = false;
+	UnsignedInt64 dynaLightHash = 14695981039346656037ULL;
+	auto mix64 = [&](UnsignedInt64 v) {
+		dynaLightHash ^= v;
+		dynaLightHash *= 1099511628211ULL;
+	};
 
 	const Int xCoordMin = m_map->getDrawOrgX() - m_map->getBorderSizeInline();
 	const Int yCoordMin = m_map->getDrawOrgY() - m_map->getBorderSizeInline();
 	const Int xCoordMax = xCoordMin + m_map->getDrawWidth();
 	const Int yCoordMax = yCoordMin + m_map->getDrawHeight();
+	mix64(static_cast<UnsignedInt64>(xCoordMin));
+	mix64(static_cast<UnsignedInt64>(yCoordMin));
+	mix64(static_cast<UnsignedInt64>(xCoordMax));
+	mix64(static_cast<UnsignedInt64>(yCoordMax));
+	mix64(static_cast<UnsignedInt64>(m_originX));
+	mix64(static_cast<UnsignedInt64>(m_originY));
 
 	for (pDynamicLightsIterator.First(); !pDynamicLightsIterator.Is_Done(); pDynamicLightsIterator.Next())
 	{
 		W3DDynamicLight *pLight = (W3DDynamicLight*)pDynamicLightsIterator.Peek_Obj();
 		pLight->m_processMe = false;
 		if (pLight->m_enabled || pLight->m_priorEnable) {
+			if (pLight->m_enabled != pLight->m_priorEnable) {
+				anyLightTransition = true;
+			}
 			Real range = pLight->Get_Attenuation_Range();
 			if (pLight->m_priorEnable) {
 				pLight->m_prevMinX = pLight->m_minX;
@@ -1437,6 +1480,18 @@ void HeightMapRenderObjClass::On_Frame_Update()
 			if (pLight->m_processMe) {
 				enabledLights[numDynaLights] = pLight;
 				numDynaLights++;
+				mix64(reinterpret_cast<uintptr_t>(pLight));
+				auto mixFloat = [&](Real f) {
+					UnsignedInt bits = 0;
+					std::memcpy(&bits, &f, sizeof(bits));
+					mix64(bits);
+				};
+				mixFloat(pos.X); mixFloat(pos.Y); mixFloat(pos.Z); mixFloat(range);
+				Vector3 diff, amb;
+				pLight->Get_Diffuse(&diff);
+				pLight->Get_Ambient(&amb);
+				mixFloat(diff.X); mixFloat(diff.Y); mixFloat(diff.Z);
+				mixFloat(amb.X); mixFloat(amb.Y); mixFloat(amb.Z);
 				if (numDynaLights == MAX_ENABLED_DYNAMIC_LIGHTS) {
 					break;
 				}
@@ -1444,6 +1499,15 @@ void HeightMapRenderObjClass::On_Frame_Update()
 		}
 		pLight->m_priorEnable = pLight->m_enabled;
 	}
+	if (numDynaLights == 0) {
+		m_lastDynaLightHashValid = false;
+		return;
+	}
+	if (!anyLightTransition && m_lastDynaLightHashValid && dynaLightHash == m_lastDynaLightHash) {
+		return;
+	}
+	m_lastDynaLightHash = dynaLightHash;
+	m_lastDynaLightHashValid = !anyLightTransition;
 	if (numDynaLights > 0) {
 		//step through each vertex buffer that needs updating
 		for (j=0; j<m_numVBTilesY; j++)
@@ -2050,10 +2114,10 @@ void HeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 		struct ZhrVulkanTerrainGuard {
 			ZhrVulkanTerrainGuard() {
 				zhr_vk_set_terrain_pass_active(true);
-				zhr_vk_set_material_hint(4u);
+				zhr_bridge_set_material_hint(4u);
 			}
 			~ZhrVulkanTerrainGuard() {
-				zhr_vk_set_material_hint(0u);
+				zhr_bridge_set_material_hint(0u);
 				zhr_vk_set_terrain_pass_active(false);
 			}
 		} zhrTerrainGuard;
@@ -2316,32 +2380,56 @@ void HeightMapRenderObjClass::renderExtraBlendTiles()
 	if (maxBlendTiles > 10000)	//we can only fit about 10000 tiles into a single VB.
 		maxBlendTiles = 10000;
 
-	DynamicVBAccessClass vb_access(BUFFER_TYPE_DYNAMIC_DX8,DX8_FVF_XYZNDUV2,maxBlendTiles*4);
-	DynamicIBAccessClass ib_access(BUFFER_TYPE_DYNAMIC_DX8,maxBlendTiles*6);
-	{
+	Int drawEdgeY=m_map->getDrawOrgY()+m_map->getDrawHeight()-1;
+	Int drawEdgeX=m_map->getDrawOrgX()+m_map->getDrawWidth()-1;
+	if (drawEdgeX > (m_map->getXExtent()-1))
+		drawEdgeX = m_map->getXExtent()-1;
+	if (drawEdgeY > (m_map->getYExtent()-1))
+		drawEdgeY = m_map->getYExtent()-1;
+	Int drawStartX=m_map->getDrawOrgX();
+	Int drawStartY=m_map->getDrawOrgY();
 
-		DynamicVBAccessClass::WriteLockClass lock(&vb_access);
-		VertexFormatXYZNDUV2* vb= lock.Get_Formatted_Vertex_Array();
-		DynamicIBAccessClass::WriteLockClass lockib(&ib_access);
-		UnsignedShort *ib=lockib.Get_Index_Array();
+	const Bool cacheHit =
+		m_extraBlendVB != nullptr &&
+		m_extraBlendIB != nullptr &&
+		m_extraBlendCachedMap == m_map &&
+		m_extraBlendCachedGeneration == m_extraBlendGeneration &&
+		m_extraBlendCachedCount == m_numExtraBlendTiles &&
+		m_extraBlendCachedStartX == drawStartX &&
+		m_extraBlendCachedStartY == drawStartY &&
+		m_extraBlendCachedEdgeX == drawEdgeX &&
+		m_extraBlendCachedEdgeY == drawEdgeY;
+
+	if (cacheHit)
+	{
+		vertexCount = m_extraBlendVertexCount;
+		indexCount = m_extraBlendIndexCount;
+	}
+	else
+	{
+		const Int neededTiles = std::min(std::max(maxBlendTiles, m_numExtraBlendTiles + 1), 10000);
+		if (m_extraBlendVBCapacity < neededTiles || !m_extraBlendVB || !m_extraBlendIB)
+		{
+			REF_PTR_RELEASE(m_extraBlendVB);
+			REF_PTR_RELEASE(m_extraBlendIB);
+			m_extraBlendVBCapacity = neededTiles;
+			m_extraBlendVB = NEW_REF(DX8VertexBufferClass, (DX8_FVF_XYZNDUV2, m_extraBlendVBCapacity * 4, DX8VertexBufferClass::USAGE_DEFAULT));
+			m_extraBlendIB = NEW_REF(DX8IndexBufferClass, (m_extraBlendVBCapacity * 6, DX8IndexBufferClass::USAGE_DEFAULT));
+		}
+
+		DX8VertexBufferClass::WriteLockClass lock(m_extraBlendVB);
+		VertexFormatXYZNDUV2* vb = (VertexFormatXYZNDUV2*)lock.Get_Vertex_Array();
+		DX8IndexBufferClass::WriteLockClass lockib(m_extraBlendIB);
+		UnsignedShort *ib = lockib.Get_Index_Array();
 
 		if (!vb || !ib) return;
 
 		const UnsignedByte* data = m_map->getDataPtr();
 
 		//Loop over visible terrain and extract all the tiles that need extra blend
-		Int drawEdgeY=m_map->getDrawOrgY()+m_map->getDrawHeight()-1;
-		Int drawEdgeX=m_map->getDrawOrgX()+m_map->getDrawWidth()-1;
-		if (drawEdgeX > (m_map->getXExtent()-1))
-			drawEdgeX = m_map->getXExtent()-1;
-		if (drawEdgeY > (m_map->getYExtent()-1))
-			drawEdgeY = m_map->getYExtent()-1;
-		Int drawStartX=m_map->getDrawOrgX();
-		Int drawStartY=m_map->getDrawOrgY();
-
 		for (Int j=0; j<m_numExtraBlendTiles; j++)
 		{
-			if (vertexCount >= (maxBlendTiles*4))
+			if (vertexCount >= (m_extraBlendVBCapacity*4))
 				break;	//no room in vertex buffer
 
 			Real U[4],V[4];
@@ -2440,17 +2528,30 @@ void HeightMapRenderObjClass::renderExtraBlendTiles()
 				indexCount +=6;
 			}
 		}
+
+		m_extraBlendVertexCount = vertexCount;
+		m_extraBlendIndexCount = indexCount;
+		m_extraBlendCachedStartX = drawStartX;
+		m_extraBlendCachedStartY = drawStartY;
+		m_extraBlendCachedEdgeX = drawEdgeX;
+		m_extraBlendCachedEdgeY = drawEdgeY;
+		m_extraBlendCachedCount = m_numExtraBlendTiles;
+		m_extraBlendCachedGeneration = m_extraBlendGeneration;
+		m_extraBlendCachedMap = m_map;
 	}
 
 	if (vertexCount)
 	{
 		//Check if we couldn't fit all blend tiles into vertex buffer so we can enlarge it for next frame.
-		if (vertexCount == (maxBlendTiles*4))
+		if (vertexCount == (m_extraBlendVBCapacity*4) && m_extraBlendVBCapacity < 10000 && m_extraBlendVBCapacity < m_numExtraBlendTiles)
+		{
 			maxBlendTiles += 16;	//enlarge by 16 to reduce trashing.
+			m_extraBlendCachedMap = nullptr;
+		}
 
 		ShaderClass::Invalidate();	//invalidate to force shader to reset since we directly changed states
-		Renderer::Set_Index_Buffer(ib_access,0);
-		Renderer::Set_Vertex_Buffer(vb_access);
+		Renderer::Set_Index_Buffer(m_extraBlendIB,0);
+		Renderer::Set_Vertex_Buffer(m_extraBlendVB);
 		VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
 		Renderer::Set_Material(vmat);
 		REF_PTR_RELEASE(vmat);

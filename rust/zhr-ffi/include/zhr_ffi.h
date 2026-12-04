@@ -228,6 +228,113 @@ int32_t zhr_vk_draw_dynamic(
     const uint16_t* indices,
     size_t index_count);
 
+// world_mat16 is a column-major matrix, or NULL to retain the current world transform.
+int32_t zhr_vk_draw_indexed_world(
+    uint32_t vb,
+    uint32_t ib,
+    uint32_t index_count,
+    uint32_t first_index,
+    int32_t vertex_offset,
+    const float* world_mat16);
+
+int32_t zhr_vk_draw_ww3d_world(
+    const ZhrVertexWw3d* vertices,
+    uint32_t vertex_count,
+    const uint16_t* indices,
+    uint32_t index_count,
+    const float* world_mat16);
+
+// Each batch record is a uint32_t opcode followed by the payload below.
+// Use little-endian 32-bit fields (including flags and IEEE 754 floats).
+// The stream address and each record must be 4-byte aligned. Append fields
+// or payload structs by value, never pointers. Matrices are column-major.
+enum {
+    ZHR_CMD_SET_SHADER = 1,           // uint32_t shader_bits
+    ZHR_CMD_SET_STENCIL = 2,          // ZhrCmdStencil
+    ZHR_CMD_SET_TEXTURE = 3,           // uint32_t texture_id (0 = white)
+    ZHR_CMD_SET_TEXTURE_STAGE1 = 4,    // uint32_t texture_id (0 = white)
+    ZHR_CMD_SET_ALPHA_TEST = 5,        // float alpha_ref
+    ZHR_CMD_SET_MATERIAL_HINT = 6,     // uint32_t hint
+    ZHR_CMD_SET_WORLD_TRANSFORM = 7,  // float matrix[16]
+    ZHR_CMD_SET_VIEW_TRANSFORM = 8,   // float matrix[16]
+    ZHR_CMD_SET_PROJ_TRANSFORM = 9,   // float matrix[16]
+    ZHR_CMD_SET_FOG = 10,             // ZhrCmdFog
+    ZHR_CMD_SET_LIGHTING = 11,        // uint32_t enabled
+    ZHR_CMD_SET_DIRECTIONAL_LIGHT = 12, // ZhrCmdDirectionalLight
+    ZHR_CMD_SET_POINT_LIGHT = 13,     // ZhrCmdPointLight
+    ZHR_CMD_SET_AMBIENT = 14,         // float rgb[3]
+    ZHR_CMD_CLEAR_LIGHT = 15,         // uint32_t index
+    ZHR_CMD_SET_TEXTURE_FACTOR = 16, // float rgba[4]
+    ZHR_CMD_SET_TEX_COMBINE = 17,     // ZhrCmdTexCombine
+    ZHR_CMD_SET_STAGE_TRANSFORM = 18, // ZhrCmdStageTransform, then float matrix[16] if has_matrix != 0
+    ZHR_CMD_DRAW_INDEXED = 19,        // ZhrCmdDrawIndexed
+    ZHR_CMD_DRAW_INDEXED_WORLD = 20, // ZhrCmdDrawIndexedWorld
+    ZHR_CMD_DRAW_WW3D = 21,           // ZhrCmdDrawWw3d, then inline geometry
+    ZHR_CMD_DRAW_WW3D_WORLD = 22,     // ZhrCmdDrawWw3dWorld, then inline geometry
+    ZHR_CMD_SET_VIEWPORT = 23,        // ZhrCmdViewport
+};
+
+// Field order matches zhr_vk_set_stencil_state.
+typedef struct ZhrCmdStencil {
+    uint32_t enabled, func, fail_op, depth_fail_op, pass_op, compare_mask, write_mask, reference;
+} ZhrCmdStencil;
+
+typedef struct ZhrCmdFog {
+    uint32_t enabled;
+    float r, g, b, start, end;
+} ZhrCmdFog;
+
+typedef struct ZhrCmdDirectionalLight {
+    uint32_t index;
+    float dx, dy, dz, r, g, b;
+} ZhrCmdDirectionalLight;
+
+typedef struct ZhrCmdPointLight {
+    uint32_t index;
+    float px, py, pz, r, g, b, range;
+} ZhrCmdPointLight;
+
+typedef struct ZhrCmdTexCombine {
+    uint32_t stage, color_op, color_args, alpha_op, alpha_args;
+} ZhrCmdTexCombine;
+
+typedef struct ZhrCmdStageTransform {
+    uint32_t stage, mode, src_idx, has_matrix;
+} ZhrCmdStageTransform;
+
+typedef struct ZhrCmdDrawIndexed {
+    uint32_t vb, ib, index_count, first_index;
+    int32_t vertex_offset;
+} ZhrCmdDrawIndexed;
+
+typedef struct ZhrCmdDrawIndexedWorld {
+    ZhrCmdDrawIndexed draw;
+    float world[16];
+} ZhrCmdDrawIndexedWorld;
+
+// Inline geometry is ZhrVertexWw3d[vertex_count] (56 bytes each), followed
+// by uint16_t[index_count] and two initialized padding bytes if index_count is odd.
+typedef struct ZhrCmdDrawWw3d {
+    uint32_t vertex_count, index_count;
+} ZhrCmdDrawWw3d;
+
+typedef struct ZhrCmdDrawWw3dWorld {
+    ZhrCmdDrawWw3d draw;
+    float world[16];
+} ZhrCmdDrawWw3dWorld;
+
+typedef struct ZhrCmdViewport {
+    uint32_t x, y, width, height;
+    float min_z, max_z;
+} ZhrCmdViewport;
+
+// Executes in order under one renderer lock. Non-empty batches require an
+// initialized renderer. Draws use the same frame and geometry preconditions
+// as individual calls. Returns 1 on success (including empty batches) and 0
+// at the first malformed record or renderer error. Earlier records stay
+// applied. A world draw sets the current world transform for subsequent draws.
+int32_t zhr_vk_execute_batch(const uint8_t* data, uint32_t byte_len);
+
 // --- Native 64-bit Cross-Platform Audio C-ABI (replaces 32-bit mss32.dll) ---
 int32_t zhr_audio_init(bool headless);
 void zhr_audio_shutdown(void);

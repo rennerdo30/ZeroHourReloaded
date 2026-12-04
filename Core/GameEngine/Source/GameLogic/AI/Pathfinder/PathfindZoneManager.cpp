@@ -244,8 +244,8 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 	}
 
 	// Now map the zones in the map back into the collapsed zones.
-	for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
-		for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
+	for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
+		for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
 			PathfindCell &cell = map[i][j];
 			cell.setZone(collapsedZones[cell.getZone()]);
 		}
@@ -422,13 +422,8 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 		}
 	}
 
-	//FLATTEN HIERARCHICAL ZONES
-	for (i=1; i<m_maxZone; i++) {
-		Int zone = m_hierarchicalZones[i];
-		m_hierarchicalZones[i] = m_hierarchicalZones[zone];
-	}
+	ZoneBlock::materializeZoneEquivalencies(m_hierarchicalZones, m_maxZone);
 
-	//THIS BLOCK IS 20%
 	ZoneBlock::flattenZones(m_groundCliffZones, m_hierarchicalZones, m_maxZone);
 	ZoneBlock::flattenZones(m_groundWaterZones, m_hierarchicalZones, m_maxZone);
 	ZoneBlock::flattenZones(m_groundRubbleZones, m_hierarchicalZones, m_maxZone);

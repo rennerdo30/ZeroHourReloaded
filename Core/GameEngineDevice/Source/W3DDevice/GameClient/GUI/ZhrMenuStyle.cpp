@@ -27,6 +27,8 @@
 
 #ifdef ZHR_VULKAN_BACKEND
 #include <zhr_ffi.h>
+extern "C" uint32_t zhr_bridge_get_graphics_mode(void);
+extern "C" void zhr_bridge_set_material_hint(uint32_t hint);
 #endif
 
 namespace ZhrMenuStyle
@@ -70,7 +72,7 @@ const char *localWindowName(const char *decorated)
 bool isRemasteredGraphicsActive()
 {
 #ifdef ZHR_VULKAN_BACKEND
-	return (zhr_vk_get_graphics_mode() & 0x3u) != 0u;
+	return (zhr_bridge_get_graphics_mode() & 0x3u) != 0u;
 #else
 	return false;
 #endif
@@ -79,7 +81,7 @@ bool isRemasteredGraphicsActive()
 UnsignedInt currentGraphicsPacked()
 {
 #ifdef ZHR_VULKAN_BACKEND
-	return zhr_vk_get_graphics_mode();
+	return zhr_bridge_get_graphics_mode();
 #else
 	return 0;
 #endif
@@ -121,11 +123,11 @@ void drawFrostedQuad(const RectClass &rect, unsigned long topColor, unsigned lon
 	glass.Add_Quad_VGradient(rect, topColor, bottomColor);
 
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_set_material_hint(2);
+	zhr_bridge_set_material_hint(2);
 #endif
 	glass.Render();
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_set_material_hint(0);
+	zhr_bridge_set_material_hint(0);
 #endif
 }
 

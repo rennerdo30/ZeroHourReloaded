@@ -168,6 +168,8 @@ struct BenchState
 	Bool finalized = FALSE;
 	Bool hudHiddenApplied = FALSE;
 	Bool shotMidDone = FALSE;
+	Bool camAppliedOnce = FALSE;
+	UnsignedInt lastCamLogicFrame = 0xFFFFFFFFu;
 
 	SteadyClock::time_point measureStartTime{};
 	SteadyClock::time_point measureEndTime{};
@@ -360,6 +362,31 @@ void applyBenchmarkCamera(UnsignedInt logicFrame)
 	if (!TheTacticalView || g_bench.camMode == CAM_REPLAY)
 		return;
 
+	// Avoid calling set3DCameraLookAt() on every render frame when the camera pose hasn't changed,
+	// because W3DView::setCameraTransform() invalidates screen-to-terrain caches and calls updateTerrain().
+	// Still check if camera shake or view updates nudged the camera away from our pinned pose.
+	static Coord3D s_lastAppliedCamPos = { 0.0f, 0.0f, 0.0f };
+	if (g_bench.camMode == CAM_FIXED && g_bench.camAppliedOnce)
+	{
+		const Coord3D curPos = TheTacticalView->get3DCameraPosition();
+		const float dx = curPos.x - s_lastAppliedCamPos.x;
+		const float dy = curPos.y - s_lastAppliedCamPos.y;
+		const float dz = curPos.z - s_lastAppliedCamPos.z;
+		if (dx * dx + dy * dy + dz * dz < 0.01f)
+			return;
+	}
+	if (g_bench.camMode == CAM_ORBIT && g_bench.camAppliedOnce && g_bench.lastCamLogicFrame == logicFrame)
+	{
+		const Coord3D curPos = TheTacticalView->get3DCameraPosition();
+		const float dx = curPos.x - s_lastAppliedCamPos.x;
+		const float dy = curPos.y - s_lastAppliedCamPos.y;
+		const float dz = curPos.z - s_lastAppliedCamPos.z;
+		if (dx * dx + dy * dy + dz * dz < 0.01f)
+			return;
+	}
+	g_bench.camAppliedOnce = TRUE;
+	g_bench.lastCamLogicFrame = logicFrame;
+
 	constexpr float kPi = 3.14159265358979323846f;
 	float targetX = g_bench.camTargetX;
 	float targetY = g_bench.camTargetY;
@@ -401,6 +428,7 @@ void applyBenchmarkCamera(UnsignedInt logicFrame)
 	Coord3D lookTarget = { targetX, targetY, groundZ };
 	TheTacticalView->setPosition(lookTarget);
 	TheTacticalView->set3DCameraLookAt(camPos, camDir, 0.0f);
+	s_lastAppliedCamPos = TheTacticalView->get3DCameraPosition();
 }
 
 void sampleDiscoverFrame(UnsignedInt frame)

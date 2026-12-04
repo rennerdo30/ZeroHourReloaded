@@ -601,14 +601,31 @@ void GameClient::update()
 
 	if (!freezeTime)
 	{
+		// Shroud visibility and fogged ghost-object snapshots only change on GameLogic ticks
+		// (or if the observed/local player switches). Skip the O(drawables * players) shroud
+		// scan on intermediate high-FPS render frames while keeping smooth drawable updates.
+		static UnsignedInt s_lastShroudLogicFrame = 0xFFFFFFFFu;
+		static Int s_lastShroudLocalPlayer = -1;
+		const UnsignedInt curLogicFrame = TheGameLogic ? TheGameLogic->getFrame() : 0u;
+		const Bool refreshShroud =
+			(TheGameLogic == nullptr) ||
+			TheGameLogic->hasUpdated() ||
+			(curLogicFrame != s_lastShroudLogicFrame) ||
+			(localPlayerIndex != s_lastShroudLocalPlayer);
+		if (refreshShroud)
+		{
+			s_lastShroudLogicFrame = curLogicFrame;
+			s_lastShroudLocalPlayer = localPlayerIndex;
+		}
+
 		Int numPlayers = ThePlayerList->getPlayerCount();
 		Int numNonLocalPlayers = 0;
 		Int nonLocalPlayerIndices[MAX_PLAYER_COUNT];
 
 #if ENABLE_CONFIGURABLE_SHROUD
-		if (TheGlobalData->m_shroudOn)
+		if (refreshShroud && TheGlobalData->m_shroudOn)
 #else
-		if (true)
+		if (refreshShroud)
 #endif
 		{
 			if (TheGhostObjectManager->trackAllPlayers())
@@ -638,9 +655,9 @@ void GameClient::update()
 			// update() could free the Drawable, so go ahead and grab 'next'
 			Drawable* next = draw->getNextDrawable();
 #if ENABLE_CONFIGURABLE_SHROUD
-			if (TheGlobalData->m_shroudOn)
+			if (refreshShroud && TheGlobalData->m_shroudOn)
 #else
-			if (true)
+			if (refreshShroud)
 #endif
 			{
 				//immobile objects need to take snapshots whenever they become fogged

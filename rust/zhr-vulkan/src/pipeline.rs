@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::mem::offset_of;
 
 use ash::vk;
@@ -9,14 +8,37 @@ use crate::shader::{
 };
 use crate::types::VertexWw3d;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PipelineLookupKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PipelineKey {
     shader: ShaderKey,
+    fragment_shader: bool,
     stencil: StencilPipelineKey,
     color_format: vk::Format,
     depth_format: vk::Format,
     wireframe: bool,
     samples: vk::SampleCountFlags,
+}
+
+impl PipelineKey {
+    pub fn new(
+        shader: ShaderKey,
+        stencil: StencilPipelineKey,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        wireframe: bool,
+        samples: vk::SampleCountFlags,
+    ) -> Self {
+        Self {
+            // Alpha-tested depth and stencil draws still need the fragment discard.
+            fragment_shader: shader.color_write() || shader.alpha_test_enabled(),
+            shader: shader.pipeline_state_key(),
+            stencil,
+            color_format,
+            depth_format,
+            wireframe,
+            samples,
+        }
+    }
 }
 
 /// Caches Vulkan 1.3 dynamic-rendering graphics pipelines keyed by `WW3D2::ShaderKey`.
@@ -26,7 +48,7 @@ pub struct PipelineCache {
     pub pipeline_layout: vk::PipelineLayout,
     vs_module: vk::ShaderModule,
     fs_module: vk::ShaderModule,
-    pipelines: HashMap<PipelineLookupKey, vk::Pipeline>,
+    pipelines: Vec<(PipelineKey, vk::Pipeline)>,
 }
 
 impl PipelineCache {
@@ -77,32 +99,19 @@ impl PipelineCache {
             pipeline_layout,
             vs_module,
             fs_module,
-            pipelines: HashMap::new(),
+            pipelines: Vec::new(),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_or_create(
+    pub(crate) fn get_or_create(
         &mut self,
         device: &ash::Device,
-        shader: ShaderKey,
-        stencil: StencilPipelineKey,
-        color_format: vk::Format,
-        depth_format: vk::Format,
-        wireframe: bool,
-        samples: vk::SampleCountFlags,
+        key: PipelineKey,
     ) -> Result<vk::Pipeline> {
-        let key = PipelineLookupKey {
-            shader: shader.pipeline_state_key(),
-            stencil,
-            color_format,
-            depth_format,
-            wireframe,
-            samples,
+        let insert_at = match self.pipelines.binary_search_by_key(&key, |entry| entry.0) {
+            Ok(index) => return Ok(self.pipelines[index].1),
+            Err(index) => index,
         };
-        if let Some(&pso) = self.pipelines.get(&key) {
-            return Ok(pso);
-        }
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -177,8 +186,8 @@ impl PipelineCache {
             })
             .line_width(1.0);
 
-        let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(key.samples);
+        let multisampling =
+            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(key.samples);
 
         let depth_test = key.shader.depth_compare() != crate::shader::DepthCompare::Always
             || key.shader.depth_write();
@@ -225,7 +234,8 @@ impl PipelineCache {
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-        let color_formats = [color_format];
+        let color_formats = [key.color_format];
+        let depth_format = key.depth_format;
         let has_stencil = matches!(
             depth_format,
             vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
@@ -240,7 +250,11 @@ impl PipelineCache {
             });
 
         let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(if key.fragment_shader {
+                &stages
+            } else {
+                &stages[..1]
+            })
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
@@ -259,14 +273,14 @@ impl PipelineCache {
                 .map_err(|(_, e)| e)?[0]
         };
 
-        self.pipelines.insert(key, pipeline);
+        self.pipelines.insert(insert_at, (key, pipeline));
         Ok(pipeline)
     }
 
     pub fn destroy_all(&mut self, device: &ash::Device) {
         // SAFETY: Called on renderer shutdown after device idle.
         unsafe {
-            for (_, pso) in self.pipelines.drain() {
+            for (_, pso) in self.pipelines.drain(..) {
                 device.destroy_pipeline(pso, None);
             }
             device.destroy_shader_module(self.vs_module, None);

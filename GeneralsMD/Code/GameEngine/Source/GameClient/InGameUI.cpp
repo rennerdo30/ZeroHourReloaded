@@ -950,7 +950,10 @@ namespace
 //-------------------------------------------------------------------------------------------------
 InGameUI::PlayerInfoList::PlayerInfoList()
 {
-	std::fill(labels, labels + ARRAY_SIZE(labels), static_cast<DisplayString*>(nullptr));
+	for (Int column = 0; column < ARRAY_SIZE(labels); ++column)
+	{
+		std::fill(labels[column], labels[column] + ARRAY_SIZE(labels[column]), static_cast<DisplayString*>(nullptr));
+	}
 	for (Int column = 0; column < ARRAY_SIZE(values); ++column)
 	{
 		std::fill(values[column], values[column] + ARRAY_SIZE(values[column]), static_cast<DisplayString*>(nullptr));
@@ -963,13 +966,25 @@ void InGameUI::PlayerInfoList::init(const AsciiString &fontName, Int pointSize, 
 	Int i;
 	GameFont *listFont = TheWindowManager->winFindFont(fontName, pointSize, bold);
 
+	const UnicodeString labelTexts[LabelType_Count] = {
+		TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelTeam", L"T"),
+		TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelMoney", L"$"),
+		TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelMoneyPerMinute", L"+"),
+		TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelRank", L"*"),
+		TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelXp", L"XP"),
+	};
+
 	for (i = 0; i < ARRAY_SIZE(labels); ++i)
 	{
-		if (!labels[i])
+		for (Int j = 0; j < MAX_PLAYER_COUNT; ++j)
 		{
-			labels[i] = TheDisplayStringManager->newDisplayString();
+			if (!labels[i][j])
+			{
+				labels[i][j] = TheDisplayStringManager->newDisplayString();
+			}
+			labels[i][j]->setFont(listFont);
+			labels[i][j]->setText(labelTexts[i]);
 		}
-		labels[i]->setFont(listFont);
 	}
 
 	for (i = 0; i < ARRAY_SIZE(values); ++i)
@@ -985,12 +1000,6 @@ void InGameUI::PlayerInfoList::init(const AsciiString &fontName, Int pointSize, 
 	}
 
 	lastValues = LastValues();
-
-	labels[LabelType_Team]->setText(TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelTeam", L"T"));
-	labels[LabelType_Money]->setText(TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelMoney", L"$"));
-	labels[LabelType_MoneyPerMinute]->setText(TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelMoneyPerMinute", L"+"));
-	labels[LabelType_Rank]->setText(TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelRank", L"*"));
-	labels[LabelType_Xp]->setText(TheGameText->FETCH_OR_SUBSTITUTE_FORMAT("GUI:PlayerInfoListLabelXp", L"XP"));
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -1000,8 +1009,11 @@ void InGameUI::PlayerInfoList::clear()
 
 	for (i = 0; i < ARRAY_SIZE(labels); ++i)
 	{
-		TheDisplayStringManager->freeDisplayString(labels[i]);
-		labels[i] = nullptr;
+		for (Int j = 0; j < MAX_PLAYER_COUNT; ++j)
+		{
+			TheDisplayStringManager->freeDisplayString(labels[i][j]);
+			labels[i][j] = nullptr;
+		}
 	}
 
 	for (i = 0; i < ARRAY_SIZE(values); ++i)
@@ -6307,13 +6319,24 @@ void InGameUI::drawRenderFps(Int &x, Int &y)
 
 void InGameUI::drawSystemTime(Int &x, Int &y)
 {
-	// current system time
-	SYSTEMTIME systemTime;
-	GetLocalTime( &systemTime );
-
-	UnicodeString TimeString;
-	TimeString.format(L"%2.2d:%2.2d:%2.2d", systemTime.wHour, systemTime.wMinute, systemTime.wSecond);
-	m_systemTimeString->setText(TimeString);
+	// current system time (only reformat text when second changes)
+	static DWORD s_lastCheckMs = 0;
+	static Int s_lastSecKey = -1;
+	const DWORD nowMs = timeGetTime();
+	if (s_lastSecKey < 0 || (nowMs - s_lastCheckMs) >= 100u)
+	{
+		s_lastCheckMs = nowMs;
+		SYSTEMTIME systemTime;
+		GetLocalTime( &systemTime );
+		const Int secKey = systemTime.wHour * 3600 + systemTime.wMinute * 60 + systemTime.wSecond;
+		if (secKey != s_lastSecKey)
+		{
+			s_lastSecKey = secKey;
+			UnicodeString TimeString;
+			TimeString.format(L"%2.2d:%2.2d:%2.2d", systemTime.wHour, systemTime.wMinute, systemTime.wSecond);
+			m_systemTimeString->setText(TimeString);
+		}
+	}
 
 	// TheSuperHackers @info at the HUD anchor this draws inline and advances x otherwise uses configured position
 	if (isAtHudAnchorPos(m_systemTimePosition))
@@ -6329,20 +6352,29 @@ void InGameUI::drawSystemTime(Int &x, Int &y)
 
 void InGameUI::drawGameTime()
 {
-	Int currentFrame = TheGameLogic->getFrame();
-	Int gameSeconds = (Int) (SECONDS_PER_LOGICFRAME_REAL * currentFrame );
-	Int hours = gameSeconds / 60 / 60;
-	Int minutes = (gameSeconds / 60) % 60;
-	Int seconds = gameSeconds % 60;
-	Int frame = currentFrame % 30;
+	const Int currentFrame = TheGameLogic->getFrame();
+	static Int s_lastGameTimeFrame = -1;
+	static Int s_lastGameTimeSeconds = -1;
+	if (currentFrame != s_lastGameTimeFrame)
+	{
+		s_lastGameTimeFrame = currentFrame;
+		const Int gameSeconds = (Int) (SECONDS_PER_LOGICFRAME_REAL * currentFrame );
+		if (gameSeconds != s_lastGameTimeSeconds)
+		{
+			s_lastGameTimeSeconds = gameSeconds;
+			const Int hours = gameSeconds / 60 / 60;
+			const Int minutes = (gameSeconds / 60) % 60;
+			const Int seconds = gameSeconds % 60;
+			UnicodeString gameTimeString;
+			gameTimeString.format(L"%2.2d:%2.2d:%2.2d", hours, minutes, seconds);
+			m_gameTimeString->setText(gameTimeString);
+		}
 
-    UnicodeString gameTimeString;
-    gameTimeString.format(L"%2.2d:%2.2d:%2.2d", hours, minutes, seconds);
-    m_gameTimeString->setText(gameTimeString);
-
-	UnicodeString gameTimeFrameString;
-    gameTimeFrameString.format(L".%2.2d", frame);
-    m_gameTimeFrameString->setText(gameTimeFrameString);
+		const Int frame = currentFrame % 30;
+		UnicodeString gameTimeFrameString;
+		gameTimeFrameString.format(L".%2.2d", frame);
+		m_gameTimeFrameString->setText(gameTimeFrameString);
+	}
 
 	// TheSuperHackers @info this implicitly offsets the game timer from the right instead of left of the screen
 	int horizontalTimerOffset = TheDisplay->getWidth() - (Int)m_gameTimePosition.x - m_gameTimeString->getWidth() - m_gameTimeFrameString->getWidth();
@@ -6356,7 +6388,7 @@ void InGameUI::drawPlayerInfoList()
 {
 	const Int baseX = (Int)(m_playerInfoListPosition.x * TheDisplay->getWidth());
 	const Int baseY = (Int)(m_playerInfoListPosition.y * TheDisplay->getHeight());
-	const Int lineH = m_playerInfoList.labels[PlayerInfoList::LabelType_Team]->getFont()->height;
+	const Int lineH = m_playerInfoList.labels[PlayerInfoList::LabelType_Team][0]->getFont()->height;
 	const Int columnGap = static_cast<Int>(lineH * (6.0f / 12.0f) + 0.5f);
 
 	UnicodeString playerInfoListValue;
@@ -6437,22 +6469,29 @@ void InGameUI::drawPlayerInfoList()
 		if (column == PlayerInfoList::LabelType_MoneyPerMinute && !showMoneyPerMinute)
 			continue;
 
-		labelWidths[column] = m_playerInfoList.labels[column]->getWidth();
+		labelWidths[column] = m_playerInfoList.labels[column][0]->getWidth();
 		columnLabelX[column] = labelX;
 		labelX += labelWidths[column] + maxValueWidths[column] + columnGap;
 	}
 
+	// Batch all background fills first so they coalesce into a single untextured draw call.
+	const Color rowBgColor = GameMakeColor(0, 0, 0, m_playerInfoListBackgroundAlpha);
 	Int drawY = baseY - ((rowCount * lineH) / 2);
 	for (Int row = 0; row < rowCount; ++row)
 	{
-		TheDisplay->drawFillRect(baseX, drawY, labelX - baseX + nameValueWidth[row], lineH, GameMakeColor(0, 0, 0, m_playerInfoListBackgroundAlpha));
+		TheDisplay->drawFillRect(baseX, drawY, labelX - baseX + nameValueWidth[row], lineH, rowBgColor);
+		drawY += lineH;
+	}
 
+	drawY = baseY - ((rowCount * lineH) / 2);
+	for (Int row = 0; row < rowCount; ++row)
+	{
 		for (column = 0; column < PlayerInfoList::LabelType_Count; ++column)
 		{
 			if (column == PlayerInfoList::LabelType_MoneyPerMinute && !showMoneyPerMinute)
 				continue;
 
-			m_playerInfoList.labels[column]->draw(columnLabelX[column], drawY, m_playerInfoListLabelColor, m_playerInfoListDropColor);
+			m_playerInfoList.labels[column][row]->draw(columnLabelX[column], drawY, m_playerInfoListLabelColor, m_playerInfoListDropColor);
 			m_playerInfoList.values[column][row]->draw(columnLabelX[column] + labelWidths[column], drawY, m_playerInfoListValueColor, m_playerInfoListDropColor);
 		}
 

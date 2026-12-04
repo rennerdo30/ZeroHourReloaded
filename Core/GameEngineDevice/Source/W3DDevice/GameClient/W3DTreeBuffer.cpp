@@ -89,6 +89,9 @@ enum
 #include "WW3D2/mesh.h"
 #include "WW3D2/meshmdl.h"
 #include "d3dx8tex.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 
 // If TEST_AND_BLEND is defined, it will do an alpha test and blend.  Otherwise just alpha test. jba. [5/30/2003]
@@ -919,6 +922,21 @@ void W3DTreeBuffer::updateVertexBuffer()
 		if (m_curNumTreeIndices[bNdx]==0) {
 			break;
 		}
+		// Avoid locking (and bumping data_version on) the static GPU vertex buffer
+		// unless at least one visible tree in this buffer actually needs updating.
+		Bool anyVisibleToUpdate = false;
+		for (Int checkTree = 0; checkTree < m_numTrees; checkTree++) {
+			if (m_trees[checkTree].bufferNdx != bNdx || !m_trees[checkTree].visible || m_trees[checkTree].treeType < 0) {
+				continue;
+			}
+			if (m_trees[checkTree].pushAsideDelta != 0.0f || m_trees[checkTree].m_toppleState != TOPPLE_UPRIGHT) {
+				anyVisibleToUpdate = true;
+				break;
+			}
+		}
+		if (!anyVisibleToUpdate) {
+			continue;
+		}
 		VertexFormatXYZNDUV1 *vb;
 		// Lock the buffers.
 	#ifdef USE_STATIC
@@ -939,10 +957,12 @@ void W3DTreeBuffer::updateVertexBuffer()
 				continue;
 			}
 			Int type = m_trees[curTree].treeType;
+			if (type < 0) {
+				continue;
+			}
 			if (m_trees[curTree].pushAsideDelta==0.0f && m_trees[curTree].m_toppleState == TOPPLE_UPRIGHT) {
 				continue; // not toppling or pushed, no need to update. jba [7/11/2003]
 			}
-			m_anyPushChanged = true;
 			if (!m_trees[curTree].visible) continue;
 			Real scale = m_trees[curTree].scale;
 			Vector3 loc = m_trees[curTree].location;
@@ -1542,7 +1562,11 @@ void W3DTreeBuffer::drawTrees(CameraClass * camera, RefRenderObjListIterator *pD
 		const W3DTreeDrawModuleData *moduleData = m_treeTypes[type].m_data;
 		if(m_trees[curTree].m_toppleState == TOPPLE_FALLING ||
 			 m_trees[curTree].m_toppleState == TOPPLE_FOGGED) {
+			const W3DToppleState prevState = m_trees[curTree].m_toppleState;
 			updateTopplingTree(m_trees+curTree, timeScale);
+			if (m_trees[curTree].visible && !(prevState == TOPPLE_FOGGED && m_trees[curTree].m_toppleState == TOPPLE_FOGGED)) {
+				m_anyPushChanged = true;
+			}
 		} else if(m_trees[curTree].m_toppleState == TOPPLE_DOWN) {
 			if (moduleData->m_killWhenToppled) {
 				if (m_trees[curTree].m_sinkFramesLeft <= 0.0f) {
@@ -1553,6 +1577,9 @@ void W3DTreeBuffer::drawTrees(CameraClass * camera, RefRenderObjListIterator *pD
 				m_trees[curTree].m_sinkFramesLeft -= timeScale;
 				m_trees[curTree].location.Z -= sinkDistancePerFrame * timeScale;
 				m_trees[curTree].m_mtx.Set_Translation(m_trees[curTree].location);
+				if (m_trees[curTree].visible) {
+					m_anyPushChanged = true;
+				}
 			}
 		} else if (m_trees[curTree].pushAsideDelta!=0.0f) {
 			m_trees[curTree].pushAside += m_trees[curTree].pushAsideDelta;
@@ -1562,13 +1589,18 @@ void W3DTreeBuffer::drawTrees(CameraClass * camera, RefRenderObjListIterator *pD
 				m_trees[curTree].pushAsideDelta = 0.0f;
 				m_trees[curTree].pushAside = 0.0f;
 			}
+			if (m_trees[curTree].visible) {
+				m_anyPushChanged = true;
+			}
 		}
 	}
 
+	const Bool allowPushUpload = (TheGameLogic == nullptr) || TheGameLogic->hasUpdated();
 	if (m_anythingChanged) {
 		loadTreesInVertexAndIndexBuffers(pDynamicLightsIterator);
 		m_anythingChanged = false;
-	} else if (m_anyPushChanged) {
+		m_anyPushChanged = false;
+	} else if (m_anyPushChanged && allowPushUpload) {
 		m_anyPushChanged = false;
 		updateVertexBuffer();
 	}

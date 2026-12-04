@@ -40,6 +40,7 @@
 #include "WW3D2/rinfo.h"
 #include "WW3D2/coltest.h"
 #include "WW3D2/lightenvironment.h"
+#include <vector>
 
 ///////////////////////////////////////////////////////////////////////////////
 // PROTOTYPES /////////////////////////////////////////////////////////////////
@@ -71,6 +72,11 @@ public:
 	virtual void	Customized_Render( RenderInfoClass &rinfo ) override;
 	virtual void	Visibility_Check(CameraClass * camera) override;
 	virtual void  Render(RenderInfoClass & rinfo) override;
+	virtual void	Remove_Render_Object(RenderObjClass * obj) override
+	{
+		m_immediateRenderListValid = FALSE;
+		SimpleSceneClass::Remove_Render_Object(obj);
+	}
 
 	void setCustomPassMode (CustomScenePassModes mode) {m_customPassMode = mode;}
 	CustomScenePassModes getCustomPassMode ()	{return m_customPassMode;}
@@ -115,7 +121,13 @@ protected:
 	LightClass						*m_infantryLight[LightEnvironmentClass::MAX_LIGHTS];	///< The global direction light modified to make infantry easier to see.
 	Int m_numGlobalLights;			///<number of global lights
 	LightEnvironmentClass	m_defaultLightEnv;		///<default light environment applied to objects without custom/dynamic lighting.
+	LightEnvironmentClass	m_infantryLightEnv;		///<precomputed light environment for infantry without custom/dynamic lighting.
 	LightEnvironmentClass	m_foggedLightEnv;		///<default light environment applied to objects without custom/dynamic lighting.
+	enum { MAX_CACHED_ACTIVE_DYNAMIC_LIGHTS = 64 };
+	W3DDynamicLight*		m_activeDynamicLights[MAX_CACHED_ACTIVE_DYNAMIC_LIGHTS];
+	SphereClass				m_activeDynamicLightSpheres[MAX_CACHED_ACTIVE_DYNAMIC_LIGHTS];
+	Int						m_activeDynamicLightCount;
+	Bool					m_sceneLightListNonEmpty;
 
 	W3DShroudMaterialPassClass	*m_shroudMaterialPass;	///< Custom render pass which applies shrouds to objects
 	W3DMaskMaterialPassClass *m_maskMaterialPass;			///< Custom render pass applied to entire scene used to mask out pixels.
@@ -134,6 +146,8 @@ protected:
 	Int m_numPotentialOccluders;
 	Int m_numPotentialOccludees;
 	Int m_numNonOccluderOrOccludee;
+	std::vector<RenderObjClass*> m_immediateRenderObjects;
+	Bool m_immediateRenderListValid;
 
 	CameraClass *m_camera;
 };

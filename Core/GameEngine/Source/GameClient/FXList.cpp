@@ -51,7 +51,7 @@
 #include "GameClient/ParticleSys.h"
 #include "GameLogic/PartitionManager.h"
 #ifdef ZHR_USE_VULKAN
-extern "C" void zhr_vk_add_wind_impulse(float x, float y, float z, float strength);
+extern "C" void zhr_bridge_add_wind_impulse(float x, float y, float z, float strength);
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -406,7 +406,7 @@ public:
 				case View::SHAKE_CINE_INSANE:  blastStrength = 4.0f;  break;
 				default:                       blastStrength = 1.25f; break;
 			}
-			zhr_vk_add_wind_impulse(primary->x, primary->y, primary->z, blastStrength);
+			zhr_bridge_add_wind_impulse(primary->x, primary->y, primary->z, blastStrength);
 #endif
 		}
 		else

@@ -23,6 +23,7 @@ class PathfindCell;
 class PathfindCellInfo
 {
 	friend class PathfindCell;
+	friend class PathfindOpenList;
 public:
 #if RETAIL_COMPATIBLE_PATHFINDING
 	static void forceCleanPathFindCellInfos();
@@ -61,4 +62,5 @@ protected:
 	/// @todo Do we need both mark values in this cell?  Can't store a single value and compare it?
 	UnsignedInt m_open:1;													///< place for marking this cell as on the open list
 	UnsignedInt m_closed:1;												///< place for marking this cell as on the closed list
+	UnsignedInt m_openCost:16; ///< Indexed cost, before a caller updates m_totalCost and removes the cell.
 };

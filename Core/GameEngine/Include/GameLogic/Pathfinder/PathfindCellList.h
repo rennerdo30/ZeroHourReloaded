@@ -18,7 +18,10 @@
 
 #pragma once
 
+#include <cstdint>
+
 class PathfindCell;
+class PathfindCellInfo;
 
 // TheSuperHackers @info The PathfindCellList class acts as a new management class for the pathfindcell open and closed lists
 class PathfindCellList
@@ -38,9 +41,35 @@ public:
 
 	Bool empty() const { return m_head == nullptr; }
 
-	Bool canReverseSort(PathfindCell& currentCell) const;
-
-private:
+protected:
 	PathfindCell* m_head;
 	PathfindCell* m_tail;
+};
+
+// The fixed-mode open list is still linked in pop order. Indexing the last
+// entry of each occupied cost lets insertion preserve FIFO ties without a scan.
+class PathfindOpenList : public PathfindCellList
+{
+	friend class PathfindCell;
+
+public:
+	void reset();
+#if RETAIL_COMPATIBLE_PATHFINDING
+	void reset(PathfindCell* newHead) { reset(); PathfindCellList::reset(newHead); }
+#endif
+
+private:
+	static constexpr unsigned BITS_PER_MASK = 64;
+	static constexpr unsigned COST_COUNT = 1u << 16;
+	static constexpr unsigned COST_MASK_COUNT = COST_COUNT / BITS_PER_MASK;
+	static constexpr unsigned GROUP_COUNT = COST_MASK_COUNT / BITS_PER_MASK;
+
+	PathfindCellInfo* findPredecessor(unsigned cost) const;
+	void insert(PathfindCellInfo* info);
+	void removeFromIndex(const PathfindCellInfo* info);
+
+	PathfindCellInfo* m_bucketTails[COST_COUNT]; // Read only for occupied costs.
+	std::uint64_t m_costMasks[COST_MASK_COUNT] = {};
+	std::uint64_t m_groupMasks[GROUP_COUNT] = {};
+	std::uint64_t m_nonEmptyGroups = 0;
 };

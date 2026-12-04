@@ -156,6 +156,7 @@ pub struct DrawUniforms {
     pub world: [[f32; 4]; 4],
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
+    pub mvp: [[f32; 4]; 4],
     /// rgb = ambient color; w = lighting_enabled (0.0 or 1.0).
     pub ambient_and_lighting: [f32; 4],
     /// rgb = fog color; w = fog_enabled (0.0 or 1.0).
@@ -192,6 +193,7 @@ impl Default for DrawUniforms {
             world: Mat4::IDENTITY.to_cols_array_2d(),
             view: Mat4::IDENTITY.to_cols_array_2d(),
             projection: Mat4::IDENTITY.to_cols_array_2d(),
+            mvp: Mat4::IDENTITY.to_cols_array_2d(),
             ambient_and_lighting: [1.0, 1.0, 1.0, 0.0],
             fog_color_and_enable: [0.0, 0.0, 0.0, 0.0],
             fog_and_shader_params: [0.0, 1000.0, -1.0, 0.0],

@@ -56,8 +56,20 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 // ============================================================================
-// Depth-Based Screen-Space Ambient Occlusion (12-tap Golden-Angle + Bilateral)
+// Depth-Based Screen-Space Ambient Occlusion (8-tap Golden-Angle + Bilateral)
 // ============================================================================
+
+// sqrt((i + 0.5) / 8) * (cos(i * 2.3999632), sin(i * 2.3999632))
+const VOGEL_DISK = array<vec2<f32>, 8>(
+    vec2<f32>(0.250000000, 0.000000000),
+    vec2<f32>(-0.319290081, 0.292495887),
+    vec2<f32>(0.048872433, -0.556876544),
+    vec2<f32>(0.402444525, 0.524917521),
+    vec2<f32>(-0.738535130, -0.130636375),
+    vec2<f32>(0.699604866, -0.445031495),
+    vec2<f32>(-0.234004003, 0.870483846),
+    vec2<f32>(-0.446271487, -0.859268154),
+);
 
 fn depth_to_view_z(d: f32) -> f32 {
     let m22 = u.params2.z;
@@ -134,37 +146,39 @@ fn fs_ssao_raw(in: VsOut) -> @location(0) vec4<f32> {
     // Interleaved Gradient Noise per-pixel rotation (zero grid banding).
     let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     let base_angle = ign * 6.2831853;
-    let golden_step = 2.3999632;
+    let c = cos(base_angle);
+    let s = sin(base_angle);
+    let rotation = mat2x2<f32>(vec2<f32>(c, s), vec2<f32>(-s, c));
 
     var occ = 0.0;
-    let samples: u32 = 8u;
     let bias = world_radius * 0.032;
-    for (var i: u32 = 0u; i < samples; i = i + 1u) {
-        let fi = (f32(i) + 0.5) / f32(samples);
-        let r = sqrt(fi);
-        let angle = base_angle + f32(i) * golden_step;
-        let offset = vec2<f32>(cos(angle), sin(angle)) * r * screen_radius;
+    let max_dist = world_radius * 2.4;
+    let max_dist_sq = max_dist * max_dist;
+    let inv_falloff = 1.0 / (world_radius * 2.2);
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let offset = (rotation * VOGEL_DISK[i]) * screen_radius;
         let sample_uv = clamp(in.uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
 
         let d_s = textureSample(t_src0, s_samp, sample_uv).r;
         if (d_s < 0.9995) {
             let z_s = depth_to_view_z(d_s);
-            let p_s = reconstruct_view_pos(sample_uv, z_s);
-            let diff = p_s - p_c;
-            let dist = length(diff);
-            if (dist > 0.0001 && dist < world_radius * 2.4) {
-                let dir = diff / dist;
-                let ndotd = max(dot(n_view, dir) - 0.14, 0.0);
-                let falloff = clamp(1.0 - dist / (world_radius * 2.2), 0.0, 1.0);
-                // Range check prevents foreground objects from haloing distant terrain behind them.
-                let dz_ok = smoothstep(world_radius * 2.4, world_radius * 0.4, abs(z_s - z_c));
-                let front_ok = select(0.0, 1.0, (z_c - z_s) > bias);
-                occ = occ + ndotd * falloff * dz_ok * front_ok;
+            let dz = z_c - z_s;
+            if (dz > bias) {
+                let diff = reconstruct_view_pos(sample_uv, z_s) - p_c;
+                let dist_sq = dot(diff, diff);
+                if (dist_sq > 0.00000001 && dist_sq < max_dist_sq) {
+                    let inv_dist = inverseSqrt(dist_sq);
+                    let ndotd = max(dot(n_view, diff) * inv_dist - 0.14, 0.0);
+                    let falloff = clamp(1.0 - dist_sq * inv_dist * inv_falloff, 0.0, 1.0);
+                    // Range check prevents foreground objects from haloing distant terrain.
+                    let dz_ok = 1.0 - smoothstep(world_radius * 0.4, max_dist, dz);
+                    occ = occ + ndotd * falloff * dz_ok;
+                }
             }
         }
     }
 
-    let ao = clamp(1.0 - (occ / f32(samples)) * u.params1.w, 0.35, 1.0);
+    let ao = clamp(1.0 - (occ * 0.125) * u.params1.w, 0.35, 1.0);
     return vec4<f32>(ao, z_c, 0.0, 1.0);
 }
 
@@ -176,21 +190,20 @@ fn fs_ssao_blur(in: VsOut) -> @location(0) vec4<f32> {
         return center;
     }
     let step = vec2<f32>(u.params1.x, u.params1.y);
-    let depth_sigma = max(z_c * 0.035, 0.08);
+    let inv_depth_sigma = 1.0 / max(z_c * 0.035, 0.08);
+    let offsets = array<f32, 4>(-2.0, -1.0, 1.0, 2.0);
+    // exp(-k²/6) for the retained spatial taps.
+    let spatial_weights = array<f32, 4>(0.51341712, 0.84648172, 0.84648172, 0.51341712);
 
     var ao_sum = center.r * 0.26;
     var w_sum = 0.26;
 
-    for (var k: i32 = -3; k <= 3; k = k + 1) {
-        if (k == 0) {
-            continue;
-        }
-        let fk = f32(k);
-        let tap = textureSample(t_src0, s_samp, in.uv + step * fk);
-        let spatial_w = exp(-(fk * fk) / 6.0);
-        let dz = abs(tap.g - z_c) / depth_sigma;
-        let range_w = exp(-(dz * dz));
-        let w = spatial_w * range_w;
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        let tap = textureSample(t_src0, s_samp, in.uv + step * offsets[i]);
+        let dz = (tap.g - z_c) * inv_depth_sigma;
+        // exp(-dz²) in base 2 keeps the steep edge rejection of the old filter.
+        let range_w = exp2(-(dz * dz) * 1.44269504);
+        let w = spatial_weights[i] * range_w;
         ao_sum = ao_sum + tap.r * w;
         w_sum = w_sum + w;
     }
@@ -258,15 +271,12 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_bloom_blur(in: VsOut) -> @location(0) vec4<f32> {
     let step = vec2<f32>(u.params1.x, u.params1.y);
+    // Exact 9-tap Gaussian via 5 hardware bilinear taps.
     var sum = textureSample(t_src0, s_samp, in.uv).rgb * 0.227027;
-    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 1.0).rgb * 0.1945946;
-    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 1.0).rgb * 0.1945946;
-    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 2.0).rgb * 0.1216216;
-    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 2.0).rgb * 0.1216216;
-    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 3.0).rgb * 0.054054;
-    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 3.0).rgb * 0.054054;
-    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 4.0).rgb * 0.016216;
-    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 4.0).rgb * 0.016216;
+    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 1.38461538).rgb * 0.3162162;
+    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 1.38461538).rgb * 0.3162162;
+    sum = sum + textureSample(t_src0, s_samp, in.uv + step * 3.23076923).rgb * 0.0702703;
+    sum = sum + textureSample(t_src0, s_samp, in.uv - step * 3.23076923).rgb * 0.0702703;
     return vec4<f32>(sum, 1.0);
 }
 
@@ -456,60 +466,112 @@ fn fs_smaa_edges(in: VsOut) -> @location(0) vec4<f32> {
 
 fn smaa_search_x_left(uv: vec2<f32>, texel: vec2<f32>) -> f32 {
     var d = 0.0;
-    for (var i: i32 = 1; i <= 14; i = i + 1) {
-        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(-f32(i) * texel.x, 0.0), 0.0);
-        if (e.g < 0.5) {
+    for (var i: i32 = 1; i <= 13; i = i + 2) {
+        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(-(f32(i) + 0.5) * texel.x, 0.0), 0.0);
+        if (e.g > 0.875 && e.r < 0.25) {
+            d = f32(i + 1);
+            continue;
+        }
+        if (e.g < 0.25) {
+            break;
+        }
+        let e1 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(-f32(i) * texel.x, 0.0), 0.0);
+        if (e1.g < 0.5) {
             break;
         }
         d = f32(i);
-        if (e.r > 0.5) {
+        if (e1.r > 0.5) {
             break;
         }
+        let e2 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(-f32(i + 1) * texel.x, 0.0), 0.0);
+        if (e2.g >= 0.5) {
+            d = f32(i + 1);
+        }
+        break;
     }
     return d;
 }
 
 fn smaa_search_x_right(uv: vec2<f32>, texel: vec2<f32>) -> f32 {
     var d = 0.0;
-    for (var i: i32 = 1; i <= 14; i = i + 1) {
-        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(f32(i) * texel.x, 0.0), 0.0);
-        if (e.g < 0.5) {
+    for (var i: i32 = 1; i <= 13; i = i + 2) {
+        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>((f32(i) + 0.5) * texel.x, 0.0), 0.0);
+        if (e.g > 0.875 && e.r < 0.25) {
+            d = f32(i + 1);
+            continue;
+        }
+        if (e.g < 0.25) {
+            break;
+        }
+        let e1 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(f32(i) * texel.x, 0.0), 0.0);
+        if (e1.g < 0.5) {
             break;
         }
         d = f32(i);
-        if (e.r > 0.5) {
+        if (e1.r > 0.5) {
             break;
         }
+        let e2 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(f32(i + 1) * texel.x, 0.0), 0.0);
+        if (e2.g >= 0.5) {
+            d = f32(i + 1);
+        }
+        break;
     }
     return d;
 }
 
 fn smaa_search_y_up(uv: vec2<f32>, texel: vec2<f32>) -> f32 {
     var d = 0.0;
-    for (var i: i32 = 1; i <= 14; i = i + 1) {
-        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, -f32(i) * texel.y), 0.0);
-        if (e.r < 0.5) {
+    for (var i: i32 = 1; i <= 13; i = i + 2) {
+        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, -(f32(i) + 0.5) * texel.y), 0.0);
+        if (e.r > 0.875 && e.g < 0.25) {
+            d = f32(i + 1);
+            continue;
+        }
+        if (e.r < 0.25) {
+            break;
+        }
+        let e1 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, -f32(i) * texel.y), 0.0);
+        if (e1.r < 0.5) {
             break;
         }
         d = f32(i);
-        if (e.g > 0.5) {
+        if (e1.g > 0.5) {
             break;
         }
+        let e2 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, -f32(i + 1) * texel.y), 0.0);
+        if (e2.r >= 0.5) {
+            d = f32(i + 1);
+        }
+        break;
     }
     return d;
 }
 
 fn smaa_search_y_down(uv: vec2<f32>, texel: vec2<f32>) -> f32 {
     var d = 0.0;
-    for (var i: i32 = 1; i <= 14; i = i + 1) {
-        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, f32(i) * texel.y), 0.0);
-        if (e.r < 0.5) {
+    for (var i: i32 = 1; i <= 13; i = i + 2) {
+        let e = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, (f32(i) + 0.5) * texel.y), 0.0);
+        if (e.r > 0.875 && e.g < 0.25) {
+            d = f32(i + 1);
+            continue;
+        }
+        if (e.r < 0.25) {
+            break;
+        }
+        let e1 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, f32(i) * texel.y), 0.0);
+        if (e1.r < 0.5) {
             break;
         }
         d = f32(i);
-        if (e.g > 0.5) {
+        if (e1.g > 0.5) {
             break;
         }
+        let e2 = textureSampleLevel(t_src0, s_samp, uv + vec2<f32>(0.0, f32(i + 1) * texel.y), 0.0);
+        if (e2.r >= 0.5) {
+            d = f32(i + 1);
+        }
+        break;
     }
     return d;
 }
@@ -680,10 +742,21 @@ impl ImageTarget {
     }
 }
 
+struct SceneDescriptorSets {
+    extract: vk::DescriptorSet,
+    composite: vk::DescriptorSet,
+    water_snapshot: vk::DescriptorSet,
+    smaa_edges: vk::DescriptorSet,
+    smaa_blend: vk::DescriptorSet,
+}
+
 /// Manages the Vulkan 1.3 HDR scene target (`R16G16B16A16_SFLOAT`), optional 4x MSAA scene+depth targets,
 /// half-res bilateral SSAO buffers, 3-pass SMAA 1x buffers, quarter-res bloom ping-pong buffers, and composite pass.
 pub struct PostProcessPipeline {
-    hdr_scene: ImageTarget,
+    // SMAA reads one HDR attachment and writes the other. The result becomes the
+    // scene attachment for UI and for the next frame, preserving attachment loads.
+    hdr_scene: [ImageTarget; 2],
+    scene_sets: [SceneDescriptorSets; 2],
     hdr_msaa: Option<ImageTarget>,
     depth_msaa: Option<ImageTarget>,
     msaa_samples: vk::SampleCountFlags,
@@ -695,25 +768,19 @@ pub struct PostProcessPipeline {
     ssao_b: ImageTarget,
     smaa_edges: ImageTarget,
     smaa_weights: ImageTarget,
-    smaa_temp: ImageTarget,
     depth_sample_view: vk::ImageView,
     linear_sampler: vk::Sampler,
     nearest_sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     descriptor_pool: vk::DescriptorPool,
-    set_extract: vk::DescriptorSet,
     set_blur_h: vk::DescriptorSet,
     set_blur_v: vk::DescriptorSet,
-    set_composite: vk::DescriptorSet,
     set_ssao_raw: vk::DescriptorSet,
     set_ssao_blur_h: vk::DescriptorSet,
     set_ssao_blur_v: vk::DescriptorSet,
     set_ssao_apply: vk::DescriptorSet,
-    set_water_snapshot: vk::DescriptorSet,
-    set_smaa_edges: vk::DescriptorSet,
     set_smaa_weights: vk::DescriptorSet,
-    set_smaa_blend: vk::DescriptorSet,
     params_ubo: GpuBuffer,
     slot_stride: usize,
     vs_module: vk::ShaderModule,
@@ -821,19 +888,7 @@ impl PostProcessPipeline {
             h,
             vk::Format::R8G8B8A8_UNORM,
         )?;
-        let smaa_temp = ImageTarget::new_with_usage(
-            ctx,
-            "zhr_smaa_temp",
-            w,
-            h,
-            HDR_FORMAT,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
-            vk::ImageAspectFlags::COLOR,
-            vk::SampleCountFlags::TYPE_1,
-        )?;
+        let hdr_alt = ImageTarget::new(ctx, "zhr_hdr_scene_alt", w, h)?;
 
         transition_images_to_shader_read(
             ctx,
@@ -846,7 +901,8 @@ impl PostProcessPipeline {
                 ssao_b.image,
                 smaa_edges.image,
                 smaa_weights.image,
-                smaa_temp.image,
+                hdr_scene.image,
+                hdr_alt.image,
             ],
         )?;
 
@@ -902,31 +958,32 @@ impl PostProcessPipeline {
         // SAFETY: `set_layout` belongs to `device`.
         let pipeline_layout = unsafe { ctx.device.create_pipeline_layout(&pl_info, None)? };
 
+        const SET_COUNT: u32 = 17;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: 24,
+                descriptor_count: SET_COUNT * 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: 12,
+                descriptor_count: SET_COUNT,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                descriptor_count: 12,
+                descriptor_count: SET_COUNT,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(12)
+            .max_sets(SET_COUNT)
             .pool_sizes(&pool_sizes);
         // SAFETY: `device` is valid.
         let descriptor_pool = unsafe { ctx.device.create_descriptor_pool(&pool_info, None)? };
 
-        let alloc_layouts = [set_layout; 12];
+        let alloc_layouts = [set_layout; SET_COUNT as usize];
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&alloc_layouts);
-        // SAFETY: Pool has room for 12 sets.
+        // SAFETY: The pool was sized for all these sets.
         let sets = unsafe { ctx.device.allocate_descriptor_sets(&alloc_info)? };
 
         let align = ctx.min_uniform_offset_alignment as usize;
@@ -1110,7 +1167,23 @@ impl PostProcessPipeline {
         )?;
 
         let me = Self {
-            hdr_scene,
+            hdr_scene: [hdr_scene, hdr_alt],
+            scene_sets: [
+                SceneDescriptorSets {
+                    extract: sets[0],
+                    composite: sets[3],
+                    water_snapshot: sets[8],
+                    smaa_edges: sets[9],
+                    smaa_blend: sets[11],
+                },
+                SceneDescriptorSets {
+                    extract: sets[12],
+                    composite: sets[13],
+                    water_snapshot: sets[14],
+                    smaa_edges: sets[15],
+                    smaa_blend: sets[16],
+                },
+            ],
             hdr_msaa,
             depth_msaa,
             msaa_samples,
@@ -1122,25 +1195,19 @@ impl PostProcessPipeline {
             ssao_b,
             smaa_edges,
             smaa_weights,
-            smaa_temp,
             depth_sample_view,
             linear_sampler,
             nearest_sampler,
             set_layout,
             pipeline_layout,
             descriptor_pool,
-            set_extract: sets[0],
             set_blur_h: sets[1],
             set_blur_v: sets[2],
-            set_composite: sets[3],
             set_ssao_raw: sets[4],
             set_ssao_blur_h: sets[5],
             set_ssao_blur_v: sets[6],
             set_ssao_apply: sets[7],
-            set_water_snapshot: sets[8],
-            set_smaa_edges: sets[9],
             set_smaa_weights: sets[10],
-            set_smaa_blend: sets[11],
             params_ubo,
             slot_stride,
             vs_module,
@@ -1173,12 +1240,12 @@ impl PostProcessPipeline {
         Ok(me)
     }
 
-    pub fn hdr_image(&self) -> vk::Image {
-        self.hdr_scene.image
+    pub fn hdr_image(&self, scene: usize) -> vk::Image {
+        self.hdr_scene[scene].image
     }
 
-    pub fn hdr_view(&self) -> vk::ImageView {
-        self.hdr_scene.view
+    pub fn hdr_view(&self, scene: usize) -> vk::ImageView {
+        self.hdr_scene[scene].view
     }
 
     pub fn hdr_msaa_view(&self) -> Option<vk::ImageView> {
@@ -1262,19 +1329,7 @@ impl PostProcessPipeline {
             h,
             vk::Format::R8G8B8A8_UNORM,
         )?;
-        let new_st = ImageTarget::new_with_usage(
-            ctx,
-            "zhr_smaa_temp",
-            w,
-            h,
-            HDR_FORMAT,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
-            vk::ImageAspectFlags::COLOR,
-            vk::SampleCountFlags::TYPE_1,
-        )?;
+        let new_alt = ImageTarget::new(ctx, "zhr_hdr_scene_alt", w, h)?;
         transition_images_to_shader_read(
             ctx,
             &[
@@ -1286,11 +1341,12 @@ impl PostProcessPipeline {
                 new_sb.image,
                 new_se.image,
                 new_sw.image,
-                new_st.image,
+                new_hdr.image,
+                new_alt.image,
             ],
         )?;
 
-        let old_hdr = std::mem::replace(&mut self.hdr_scene, new_hdr);
+        let old_hdr = std::mem::replace(&mut self.hdr_scene, [new_hdr, new_alt]);
         let old_hdr_msaa = std::mem::replace(&mut self.hdr_msaa, new_hdr_msaa);
         let old_depth_msaa = std::mem::replace(&mut self.depth_msaa, new_depth_msaa);
         let old_ba = std::mem::replace(&mut self.bloom_a, new_ba);
@@ -1301,8 +1357,9 @@ impl PostProcessPipeline {
         let old_sb = std::mem::replace(&mut self.ssao_b, new_sb);
         let old_se = std::mem::replace(&mut self.smaa_edges, new_se);
         let old_sw = std::mem::replace(&mut self.smaa_weights, new_sw);
-        let old_st = std::mem::replace(&mut self.smaa_temp, new_st);
-        old_hdr.destroy(ctx);
+        for image in old_hdr {
+            image.destroy(ctx);
+        }
         if let Some(t) = old_hdr_msaa {
             t.destroy(ctx);
         }
@@ -1317,7 +1374,6 @@ impl PostProcessPipeline {
         old_sb.destroy(ctx);
         old_se.destroy(ctx);
         old_sw.destroy(ctx);
-        old_st.destroy(ctx);
 
         self.depth_sample_view = depth_sample_view;
 
@@ -1388,13 +1444,6 @@ impl PostProcessPipeline {
         let dsro = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
         write_set(
-            self.set_extract,
-            self.hdr_scene.view,
-            sro,
-            self.bloom_a.view,
-            self.linear_sampler,
-        );
-        write_set(
             self.set_blur_h,
             self.bloom_a.view,
             sro,
@@ -1406,13 +1455,6 @@ impl PostProcessPipeline {
             self.bloom_b.view,
             sro,
             self.bloom_b.view,
-            self.linear_sampler,
-        );
-        write_set(
-            self.set_composite,
-            self.hdr_scene.view,
-            sro,
-            self.bloom_a.view,
             self.linear_sampler,
         );
 
@@ -1445,59 +1487,73 @@ impl PostProcessPipeline {
             self.bloom_a.view,
             self.linear_sampler,
         );
-        // Pre-water snapshot pass: reads opaque depth (t_src0) + opaque HDR seabed/rocks (t_src1).
-        write_set(
-            self.set_water_snapshot,
-            self.depth_sample_view,
-            dsro,
-            self.hdr_scene.view,
-            self.nearest_sampler,
-        );
-        // 3-pass SMAA 1x descriptors (edges reads hdr_scene; weights reads smaa_edges; blend reads hdr_scene + smaa_weights).
-        write_set(
-            self.set_smaa_edges,
-            self.hdr_scene.view,
-            sro,
-            self.bloom_a.view,
-            self.nearest_sampler,
-        );
         write_set(
             self.set_smaa_weights,
             self.smaa_edges.view,
             sro,
             self.bloom_a.view,
-            self.nearest_sampler,
-        );
-        write_set(
-            self.set_smaa_blend,
-            self.hdr_scene.view,
-            sro,
-            self.smaa_weights.view,
             self.linear_sampler,
         );
+
+        // Keep descriptors immutable while either frame slot is in flight.
+        for (image, sets) in self.hdr_scene.iter().zip(&self.scene_sets) {
+            write_set(
+                sets.extract,
+                image.view,
+                sro,
+                self.bloom_a.view,
+                self.linear_sampler,
+            );
+            write_set(
+                sets.composite,
+                image.view,
+                sro,
+                self.bloom_a.view,
+                self.linear_sampler,
+            );
+            write_set(
+                sets.water_snapshot,
+                self.depth_sample_view,
+                dsro,
+                image.view,
+                self.nearest_sampler,
+            );
+            write_set(
+                sets.smaa_edges,
+                image.view,
+                sro,
+                self.bloom_a.view,
+                self.nearest_sampler,
+            );
+            write_set(
+                sets.smaa_blend,
+                image.view,
+                sro,
+                self.smaa_weights.view,
+                self.linear_sampler,
+            );
+        }
     }
 
     /// Runs 3-pass SMAA 1x morphological anti-aliasing directly on the resolved 3D `hdr_scene`
     /// (before 2D HUD/UI draws on top, so fonts & icons remain 100% razor-sharp while alpha-tested
     /// fences, barbed wire, palm fronds, shadows, and specular edges are smoothed with zero blur).
-    /// Expects `hdr_scene` in `COLOR_ATTACHMENT_OPTIMAL` and leaves it in `COLOR_ATTACHMENT_OPTIMAL`.
+    /// Leaves the input shader-readable and the output ready for attachment loads.
     pub fn apply_smaa(
         &mut self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_slot: usize,
+        scene: usize,
         settings: GraphicsSettings,
     ) -> Result<()> {
-        if settings.mode == GraphicsMode::Classic || !settings.post_fx {
-            return Ok(());
-        }
         let split_x_uv = if settings.mode == GraphicsMode::SplitScreen {
             0.5
         } else {
             -1.0
         };
-        let inv_w = 1.0 / (self.hdr_scene.width.max(1) as f32);
-        let inv_h = 1.0 / (self.hdr_scene.height.max(1) as f32);
+        let inv_w = 1.0 / (self.hdr_scene[scene].width.max(1) as f32);
+        let inv_h = 1.0 / (self.hdr_scene[scene].height.max(1) as f32);
 
         let base_slot = frame_slot * SLOTS_PER_FRAME + 12;
         let off_edges = (base_slot * self.slot_stride) as u32;
@@ -1527,35 +1583,37 @@ impl PostProcessPipeline {
             .write_bytes(off_blend as usize, bytemuck::bytes_of(&p_blend))?;
 
         let full_extent = vk::Extent2D {
-            width: self.hdr_scene.width,
-            height: self.hdr_scene.height,
+            width: self.hdr_scene[scene].width,
+            height: self.hdr_scene[scene].height,
         };
 
-        // 1. Transition hdr_scene -> SHADER_READ_ONLY_OPTIMAL.
-        cmd_barrier(
+        // 1. Transition hdr_scene -> SHADER_READ_ONLY_OPTIMAL and smaa_edges -> COLOR_ATTACHMENT_OPTIMAL.
+        cmd_barriers(
             device,
             cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &[
+                color_barrier(
+                    self.hdr_scene[scene].image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.smaa_edges.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
 
         // 2. Pass 1: Edge Detection -> smaa_edges.
-        cmd_barrier(
-            device,
-            cmd,
-            self.smaa_edges.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
         draw_fullscreen_pass(
             device,
             cmd,
@@ -1563,33 +1621,35 @@ impl PostProcessPipeline {
             full_extent,
             self.smaa_edges_pipeline,
             self.pipeline_layout,
-            self.set_smaa_edges,
+            self.scene_sets[scene].smaa_edges,
             off_edges,
             false,
         );
-        cmd_barrier(
-            device,
-            cmd,
-            self.smaa_edges.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
 
         // 3. Pass 2: Blending Weight Calculation -> smaa_weights.
-        cmd_barrier(
+        cmd_barriers(
             device,
             cmd,
-            self.smaa_weights.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            &[
+                color_barrier(
+                    self.smaa_edges.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.smaa_weights.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         draw_fullscreen_pass(
             device,
@@ -1602,117 +1662,42 @@ impl PostProcessPipeline {
             off_weights,
             false,
         );
-        cmd_barrier(
-            device,
-            cmd,
-            self.smaa_weights.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
 
-        // 4. Pass 3: Neighborhood Blending -> smaa_temp.
-        cmd_barrier(
+        // 4. Pass 3: Neighborhood Blending -> the other HDR attachment.
+        cmd_barriers(
             device,
             cmd,
-            self.smaa_temp.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            &[
+                color_barrier(
+                    self.smaa_weights.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.hdr_scene[1 - scene].image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         draw_fullscreen_pass(
             device,
             cmd,
-            self.smaa_temp.view,
+            self.hdr_scene[1 - scene].view,
             full_extent,
             self.smaa_blend_pipeline,
             self.pipeline_layout,
-            self.set_smaa_blend,
+            self.scene_sets[scene].smaa_blend,
             off_blend,
             false,
-        );
-
-        // 5. Copy anti-aliased smaa_temp -> hdr_scene and restore layouts.
-        cmd_barrier(
-            device,
-            cmd,
-            self.smaa_temp.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        );
-        cmd_barrier(
-            device,
-            cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
-        let region = [vk::ImageCopy::default()
-            .src_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .mip_level(0)
-                    .base_array_layer(0)
-                    .layer_count(1),
-            )
-            .dst_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .mip_level(0)
-                    .base_array_layer(0)
-                    .layer_count(1),
-            )
-            .extent(vk::Extent3D {
-                width: full_extent.width,
-                height: full_extent.height,
-                depth: 1,
-            })];
-        // SAFETY: Both images match format/extent and are in TRANSFER_SRC/TRANSFER_DST layouts.
-        unsafe {
-            device.cmd_copy_image(
-                cmd,
-                self.smaa_temp.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.hdr_scene.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-        }
-        cmd_barrier(
-            device,
-            cmd,
-            self.smaa_temp.image,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-        cmd_barrier(
-            device,
-            cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         );
 
         Ok(())
@@ -1727,6 +1712,7 @@ impl PostProcessPipeline {
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_slot: usize,
+        scene: usize,
         depth_image: vk::Image,
         depth_format: vk::Format,
         proj: Mat4,
@@ -1796,19 +1782,35 @@ impl PostProcessPipeline {
 
         let depth_aspect = depth_barrier_aspect(depth_format);
 
-        // Transition depth attachment -> DEPTH_STENCIL_READ_ONLY_OPTIMAL for SSAO sampling.
-        cmd_depth_barrier(
+        // Transition depth attachment -> DEPTH_STENCIL_READ_ONLY_OPTIMAL and ssao_a -> COLOR_ATTACHMENT_OPTIMAL.
+        cmd_barriers(
             device,
             cmd,
-            depth_image,
-            depth_aspect,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            &[
+                depth_barrier(
+                    depth_image,
+                    depth_aspect,
+                    // Vulkan performs depth/stencil attachment resolves in COLOR_ATTACHMENT_OUTPUT.
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.ssao_a.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
 
         let ssao_extent = vk::Extent2D {
@@ -1816,18 +1818,7 @@ impl PostProcessPipeline {
             height: self.ssao_a.height,
         };
 
-        // Pass 1: Raw 12-tap spiral SSAO -> ssao_a.
-        cmd_barrier(
-            device,
-            cmd,
-            self.ssao_a.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
+        // Pass 1: Raw 8-tap rotated Vogel SSAO -> ssao_a.
         draw_fullscreen_pass(
             device,
             cmd,
@@ -1839,29 +1830,31 @@ impl PostProcessPipeline {
             off_raw,
             false,
         );
-        cmd_barrier(
-            device,
-            cmd,
-            self.ssao_a.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
 
         // Pass 2: Bilateral horizontal blur -> ssao_b.
-        cmd_barrier(
+        cmd_barriers(
             device,
             cmd,
-            self.ssao_b.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            &[
+                color_barrier(
+                    self.ssao_a.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.ssao_b.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         draw_fullscreen_pass(
             device,
@@ -1874,29 +1867,31 @@ impl PostProcessPipeline {
             off_bh,
             false,
         );
-        cmd_barrier(
-            device,
-            cmd,
-            self.ssao_b.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
 
         // Pass 3: Bilateral vertical blur -> ssao_a.
-        cmd_barrier(
+        cmd_barriers(
             device,
             cmd,
-            self.ssao_a.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            &[
+                color_barrier(
+                    self.ssao_b.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.ssao_a.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         draw_fullscreen_pass(
             device,
@@ -1909,27 +1904,41 @@ impl PostProcessPipeline {
             off_bv,
             false,
         );
-        cmd_barrier(
-            device,
-            cmd,
-            self.ssao_a.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
 
         // Pass 4: Multiply smooth SSAO directly into hdr_scene (load_op = LOAD, DST_COLOR * ZERO).
+        cmd_barriers(
+            device,
+            cmd,
+            &[
+                color_barrier(
+                    self.ssao_a.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.hdr_scene[scene].image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
+        );
         let hdr_extent = vk::Extent2D {
-            width: self.hdr_scene.width,
-            height: self.hdr_scene.height,
+            width: self.hdr_scene[scene].width,
+            height: self.hdr_scene[scene].height,
         };
         draw_fullscreen_pass(
             device,
             cmd,
-            self.hdr_scene.view,
+            self.hdr_scene[scene].view,
             hdr_extent,
             self.ssao_apply_pipeline,
             self.pipeline_layout,
@@ -1947,9 +1956,11 @@ impl PostProcessPipeline {
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         );
@@ -1967,6 +1978,7 @@ impl PostProcessPipeline {
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_slot: usize,
+        scene: usize,
         depth_image: vk::Image,
         depth_format: vk::Format,
         proj: Mat4,
@@ -1998,41 +2010,43 @@ impl PostProcessPipeline {
             .write_bytes(off_wd as usize, bytemuck::bytes_of(&p_wd))?;
 
         let depth_aspect = depth_barrier_aspect(depth_format);
-        cmd_depth_barrier(
+        cmd_barriers(
             device,
             cmd,
-            depth_image,
-            depth_aspect,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        );
-        cmd_barrier(
-            device,
-            cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-
-        cmd_barrier(
-            device,
-            cmd,
-            self.water_depth.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            &[
+                depth_barrier(
+                    depth_image,
+                    depth_aspect,
+                    // Vulkan performs depth/stencil attachment resolves in COLOR_ATTACHMENT_OUTPUT.
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.hdr_scene[scene].image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.water_depth.image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         let wd_extent = vk::Extent2D {
             width: self.water_depth.width,
@@ -2045,46 +2059,48 @@ impl PostProcessPipeline {
             wd_extent,
             self.water_depth_pipeline,
             self.pipeline_layout,
-            self.set_water_snapshot,
+            self.scene_sets[scene].water_snapshot,
             off_wd,
             false,
         );
-        cmd_barrier(
+        cmd_barriers(
             device,
             cmd,
-            self.water_depth.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-
-        cmd_barrier(
-            device,
-            cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-        cmd_depth_barrier(
-            device,
-            cmd,
-            depth_image,
-            depth_aspect,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            &[
+                color_barrier(
+                    self.water_depth.image,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ),
+                color_barrier(
+                    self.hdr_scene[scene].image,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ),
+                depth_barrier(
+                    depth_image,
+                    depth_aspect,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ),
+            ],
         );
         Ok(())
     }
@@ -2098,14 +2114,15 @@ impl PostProcessPipeline {
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_slot: usize,
+        scene: usize,
     ) -> Result<()> {
         let base_slot = frame_slot * SLOTS_PER_FRAME + 8;
         let off_copy = (base_slot * self.slot_stride) as u32;
         let off_bh = ((base_slot + 1) * self.slot_stride) as u32;
         let off_bv = ((base_slot + 2) * self.slot_stride) as u32;
 
-        let inv_w = 1.0 / (self.hdr_scene.width.max(1) as f32);
-        let inv_h = 1.0 / (self.hdr_scene.height.max(1) as f32);
+        let inv_w = 1.0 / (self.hdr_scene[scene].width.max(1) as f32);
+        let inv_h = 1.0 / (self.hdr_scene[scene].height.max(1) as f32);
         let inv_bw = 1.0 / (self.bloom_a.width.max(1) as f32);
         let inv_bh = 1.0 / (self.bloom_a.height.max(1) as f32);
 
@@ -2141,7 +2158,7 @@ impl PostProcessPipeline {
         cmd_barrier(
             device,
             cmd,
-            self.hdr_scene.image,
+            self.hdr_scene[scene].image,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
@@ -2169,7 +2186,7 @@ impl PostProcessPipeline {
             blur_extent,
             self.backdrop_copy_pipeline,
             self.pipeline_layout,
-            self.set_extract,
+            self.scene_sets[scene].extract,
             off_copy,
             false,
         );
@@ -2259,11 +2276,11 @@ impl PostProcessPipeline {
         cmd_barrier(
             device,
             cmd,
-            self.hdr_scene.image,
+            self.hdr_scene[scene].image,
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         );
@@ -2279,6 +2296,7 @@ impl PostProcessPipeline {
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_slot: usize,
+        scene: usize,
         target_image: vk::Image,
         target_view: vk::ImageView,
         target_old_layout: vk::ImageLayout,
@@ -2299,8 +2317,8 @@ impl PostProcessPipeline {
         let off_blur_v = ((base_slot + 2) * self.slot_stride) as u32;
         let off_comp = ((base_slot + 3) * self.slot_stride) as u32;
 
-        let inv_w = 1.0 / (self.hdr_scene.width.max(1) as f32);
-        let inv_h = 1.0 / (self.hdr_scene.height.max(1) as f32);
+        let inv_w = 1.0 / (self.hdr_scene[scene].width.max(1) as f32);
+        let inv_h = 1.0 / (self.hdr_scene[scene].height.max(1) as f32);
         let inv_bw = 1.0 / (self.bloom_a.width.max(1) as f32);
         let inv_bh = 1.0 / (self.bloom_a.height.max(1) as f32);
 
@@ -2344,36 +2362,51 @@ impl PostProcessPipeline {
         self.params_ubo
             .write_bytes(off_comp as usize, bytemuck::bytes_of(&p_comp))?;
 
-        // 1. Transition HDR scene attachment -> SHADER_READ_ONLY_OPTIMAL.
-        cmd_barrier(
-            device,
-            cmd,
-            self.hdr_scene.image,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-
-        // 2. Optional quarter-res bloom extract + separable Gaussian blur (H + V).
+        // 1-2. Transition HDR scene -> SHADER_READ_ONLY_OPTIMAL and optional bloom + composite.
+        let (output_src_stage, output_src_access) = match target_old_layout {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            ),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+            // The swapchain acquire semaphore waits at COLOR_ATTACHMENT_OUTPUT.
+            _ => (
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::NONE,
+            ),
+        };
         if post_active {
             let bloom_extent = vk::Extent2D {
                 width: self.bloom_a.width,
                 height: self.bloom_a.height,
             };
 
-            cmd_barrier(
+            cmd_barriers(
                 device,
                 cmd,
-                self.bloom_a.image,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                &[
+                    color_barrier(
+                        self.hdr_scene[scene].image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    color_barrier(
+                        self.bloom_a.image,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                ],
             );
             draw_fullscreen_pass(
                 device,
@@ -2382,32 +2415,34 @@ impl PostProcessPipeline {
                 bloom_extent,
                 self.extract_pipeline,
                 self.pipeline_layout,
-                self.set_extract,
+                self.scene_sets[scene].extract,
                 off_extract,
                 false,
             );
-            cmd_barrier(
-                device,
-                cmd,
-                self.bloom_a.image,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
 
-            cmd_barrier(
+            cmd_barriers(
                 device,
                 cmd,
-                self.bloom_b.image,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                &[
+                    color_barrier(
+                        self.bloom_a.image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    color_barrier(
+                        self.bloom_b.image,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                ],
             );
             draw_fullscreen_pass(
                 device,
@@ -2420,28 +2455,30 @@ impl PostProcessPipeline {
                 off_blur_h,
                 false,
             );
-            cmd_barrier(
-                device,
-                cmd,
-                self.bloom_b.image,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
 
-            cmd_barrier(
+            cmd_barriers(
                 device,
                 cmd,
-                self.bloom_a.image,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                &[
+                    color_barrier(
+                        self.bloom_b.image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    color_barrier(
+                        self.bloom_a.image,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                ],
             );
             draw_fullscreen_pass(
                 device,
@@ -2454,31 +2491,57 @@ impl PostProcessPipeline {
                 off_blur_v,
                 false,
             );
-            cmd_barrier(
+
+            cmd_barriers(
                 device,
                 cmd,
-                self.bloom_a.image,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &[
+                    color_barrier(
+                        self.bloom_a.image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    color_barrier(
+                        target_image,
+                        output_src_stage,
+                        output_src_access,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        target_old_layout,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                ],
+            );
+        } else {
+            cmd_barriers(
+                device,
+                cmd,
+                &[
+                    color_barrier(
+                        self.hdr_scene[scene].image,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ),
+                    color_barrier(
+                        target_image,
+                        output_src_stage,
+                        output_src_access,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        target_old_layout,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ),
+                ],
             );
         }
-
-        // 3. Transition final output image -> COLOR_ATTACHMENT_OPTIMAL and composite.
-        cmd_barrier(
-            device,
-            cmd,
-            target_image,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            target_old_layout,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
         draw_fullscreen_pass(
             device,
             cmd,
@@ -2486,7 +2549,7 @@ impl PostProcessPipeline {
             target_extent,
             self.composite_pipeline,
             self.pipeline_layout,
-            self.set_composite,
+            self.scene_sets[scene].composite,
             off_comp,
             false,
         );
@@ -2495,7 +2558,9 @@ impl PostProcessPipeline {
     }
 
     pub fn destroy(self, ctx: &mut VkContext) {
-        self.hdr_scene.destroy(ctx);
+        for image in self.hdr_scene {
+            image.destroy(ctx);
+        }
         if let Some(t) = self.hdr_msaa {
             t.destroy(ctx);
         }
@@ -2510,7 +2575,6 @@ impl PostProcessPipeline {
         self.ssao_b.destroy(ctx);
         self.smaa_edges.destroy(ctx);
         self.smaa_weights.destroy(ctx);
-        self.smaa_temp.destroy(ctx);
         self.params_ubo.destroy(ctx);
         // SAFETY: Caller ensures GPU is idle.
         unsafe {
@@ -2634,9 +2698,7 @@ fn draw_fullscreen_pass(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_barrier(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
+fn color_barrier<'a>(
     image: vk::Image,
     src_stage: vk::PipelineStageFlags2,
     src_access: vk::AccessFlags2,
@@ -2644,8 +2706,8 @@ fn cmd_barrier(
     dst_access: vk::AccessFlags2,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
-) {
-    let barrier = [vk::ImageMemoryBarrier2::default()
+) -> vk::ImageMemoryBarrier2<'a> {
+    vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src_stage)
         .src_access_mask(src_access)
         .dst_stage_mask(dst_stage)
@@ -2660,10 +2722,64 @@ fn cmd_barrier(
                 .level_count(1)
                 .base_array_layer(0)
                 .layer_count(1),
-        )];
-    let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
-    // SAFETY: Valid image barrier on recording command buffer.
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn depth_barrier<'a>(
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+) -> vk::ImageMemoryBarrier2<'a> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+}
+
+fn cmd_barriers(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    barriers: &[vk::ImageMemoryBarrier2<'_>],
+) {
+    let dep = vk::DependencyInfo::default().image_memory_barriers(barriers);
+    // SAFETY: Valid image barriers on recording command buffer.
     unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+) {
+    let barrier = [color_barrier(
+        image, src_stage, src_access, dst_stage, dst_access, old_layout, new_layout,
+    )];
+    cmd_barriers(device, cmd, &barrier);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2679,25 +2795,10 @@ fn cmd_depth_barrier(
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
 ) {
-    let barrier = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(src_stage)
-        .src_access_mask(src_access)
-        .dst_stage_mask(dst_stage)
-        .dst_access_mask(dst_access)
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .image(image)
-        .subresource_range(
-            vk::ImageSubresourceRange::default()
-                .aspect_mask(aspect)
-                .base_mip_level(0)
-                .level_count(1)
-                .base_array_layer(0)
-                .layer_count(1),
-        )];
-    let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
-    // SAFETY: Valid image barrier on recording command buffer.
-    unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+    let barrier = [depth_barrier(
+        image, aspect, src_stage, src_access, dst_stage, dst_access, old_layout, new_layout,
+    )];
+    cmd_barriers(device, cmd, &barrier);
 }
 
 fn transition_images_to_shader_read(ctx: &VkContext, images: &[vk::Image]) -> Result<()> {

@@ -1278,6 +1278,8 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 		return false;
 
 	//Fine tune that position by looking at a even smaller radius.
+	// Note: original retail logic evaluates pos.x and pos.y both with (x-5), so the inner
+	// y loop repeated the exact same coordinate 11 times. Hoisting preserves bit-exact results.
 	Coord3D veryBestPos;
 	xCount = 11;
 	yCount = 11;
@@ -1285,24 +1287,23 @@ Bool AIPlayer::computeSuperweaponTarget(const SpecialPowerTemplate *power, Coord
 	Int count = 0;
 	for( x = 0; x < xCount; x++ )
 	{
-		for( y = 0; y < yCount; y++ )
+		pos.x = bestPos.x + (x-5)*(weaponRadius/10);
+		pos.y = bestPos.y + (x-5)*(weaponRadius/10);
+		pos.z = 0;
+		Int curCash = getPlayerSuperweaponValue( &pos, playerNdx, weaponRadius, targetMilitaryUnits );
+		if ( curCash > cash)
 		{
-			pos.x = bestPos.x + (x-5)*(weaponRadius/10);
-			pos.y = bestPos.y + (x-5)*(weaponRadius/10);
-			pos.z = 0;
-			Int curCash = getPlayerSuperweaponValue( &pos, playerNdx, weaponRadius, targetMilitaryUnits );
-			if ( curCash > cash)
-			{
-				cash = curCash;
-				veryBestPos = pos;
-				count = 1;
-			}
-			else if (curCash==cash)
-			{
-				veryBestPos.x += pos.x;
-				veryBestPos.y += pos.y;
-				count++;
-			}
+			cash = curCash;
+			veryBestPos.x = pos.x * yCount;
+			veryBestPos.y = pos.y * yCount;
+			veryBestPos.z = 0;
+			count = yCount;
+		}
+		else if (curCash==cash)
+		{
+			veryBestPos.x += pos.x * yCount;
+			veryBestPos.y += pos.y * yCount;
+			count += yCount;
 		}
 	}
 	if (count>1) {

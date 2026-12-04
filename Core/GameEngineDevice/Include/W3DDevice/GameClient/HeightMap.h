@@ -104,6 +104,21 @@ protected:
 	Int m_numVertexBufferTiles;	///<number of vertex buffers needed to store this heightmap
 	Int	m_numBlockColumnsInLastVB;///<a VB tile may be partially filled, this indicates how many 2x2 vertex blocks are filled.
 	Int	m_numBlockRowsInLastVB;///<a VB tile may be partially filled, this indicates how many 2x2 vertex blocks are filled.
+	DX8VertexBufferClass *m_extraBlendVB;
+	DX8IndexBufferClass *m_extraBlendIB;
+	Int m_extraBlendVBCapacity;
+	Int m_extraBlendVertexCount;
+	Int m_extraBlendIndexCount;
+	Int m_extraBlendCachedStartX;
+	Int m_extraBlendCachedStartY;
+	Int m_extraBlendCachedEdgeX;
+	Int m_extraBlendCachedEdgeY;
+	Int m_extraBlendCachedCount;
+	UnsignedInt m_extraBlendGeneration;
+	UnsignedInt m_extraBlendCachedGeneration;
+	WorldHeightMap *m_extraBlendCachedMap;
+	UnsignedInt64 m_lastDynaLightHash;
+	Bool m_lastDynaLightHashValid;
 
 	DX8VertexBufferClass *getVertexBufferTile(Int x, Int y);
 	VERTEX_FORMAT *getVertexBufferBackup(Int x, Int y);

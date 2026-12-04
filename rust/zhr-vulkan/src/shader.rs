@@ -6,7 +6,7 @@ use crate::error::{Result, VkError};
 ///
 /// Bit layout matches `ShaderShiftConstants` so `WW3D2::ShaderClass::Get_Bits()` can be passed directly.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShaderKey(pub u32);
 
 impl ShaderKey {
@@ -225,7 +225,7 @@ impl ShaderKey {
 }
 
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DepthCompare {
     Never = 0,
     Less = 1,
@@ -306,7 +306,7 @@ impl DstBlend {
 
 /// Hardware stencil operation matching D3D8 `D3DSTENCILOP` values (1..=8).
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum StencilOp {
     #[default]
     Keep = 1,
@@ -348,7 +348,7 @@ impl StencilOp {
 }
 
 /// Static PSO-cached portion of stencil state (masks & reference are dynamic in Vulkan).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StencilPipelineKey {
     pub enabled: bool,
     pub func: DepthCompare,
@@ -436,6 +436,7 @@ struct DrawUniforms {
     world: mat4x4<f32>,
     view: mat4x4<f32>,
     projection: mat4x4<f32>,
+    mvp: mat4x4<f32>,
     ambient_and_lighting: vec4<f32>,
     fog_color_and_enable: vec4<f32>,
     fog_and_shader_params: vec4<f32>,
@@ -502,7 +503,8 @@ fn vs_main(in: VsIn) -> VsOut {
 
     // Real-Time GPU Wind + Explosion Blast-Reactive Cloth Simulation (flags, banners, tarps & canopies):
     // `water_params.y == 6.0` (flag/banner), `7.0` (canopy/tarp); `in.uv1.x` = pin flexibility [0..1], `in.uv1.y` = cross coord.
-    if (u.camera_pos_and_pbr.w > 0.5 && u.water_params.y >= 5.5) {
+    let cloth = u.camera_pos_and_pbr.w > 0.5 && u.water_params.y >= 5.5;
+    if (cloth) {
         let flex = clamp(in.uv1.x, 0.0, 1.0);
         if (flex > 0.001) {
             let is_flag = u.water_params.y < 6.5;
@@ -561,7 +563,13 @@ fn vs_main(in: VsIn) -> VsOut {
     }
 
     let view_pos = u.view * world_pos;
-    let clip_pos = u.projection * view_pos;
+    var clip_pos: vec4<f32>;
+    if (cloth) {
+        // Cloth is displaced in world space before projection.
+        clip_pos = u.projection * view_pos;
+    } else {
+        clip_pos = u.mvp * vec4<f32>(in.position, 1.0);
+    }
 
     var lit_rgb = in.color.rgb;
     if (u.ambient_and_lighting.w > 0.5) {
@@ -594,7 +602,10 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip_pos = clip_pos;
     out.color = vec4<f32>(lit_rgb, in.color.a);
     out.uv0 = eval_tex_gen(u.tex_gen_params.x, u.tex_gen_params.y, u.tex_matrix0, view_pos, in.uv0, in.uv1);
-    out.view_dist = length(view_pos.xyz);
+    out.view_dist = 0.0;
+    if (u.fog_color_and_enable.w > 0.5) {
+        out.view_dist = length(view_pos.xyz);
+    }
     out.uv1 = eval_tex_gen(u.tex_gen_params.z, u.tex_gen_params.w, u.tex_matrix1, view_pos, in.uv0, in.uv1);
     out.world_pos = world_pos.xyz;
     out.world_normal = n_world;
@@ -754,10 +765,21 @@ fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: ve
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let tex0 = textureSample(t_diffuse, s_diffuse, in.uv0);
-    let tex1 = textureSample(t_diffuse1, s_diffuse1, in.uv1);
+    // Uniform draw flags preserve implicit derivatives and mip selection.
+    let use_combiner = u.stage0_ops.x != 0u;
+    var tex0 = vec4<f32>(1.0);
+    if (use_combiner || u.fog_and_shader_params.w > 0.5) {
+        tex0 = textureSample(t_diffuse, s_diffuse, in.uv0);
+    }
+    var tex1 = vec4<f32>(1.0);
+    if (use_combiner && u.stage1_ops.x != 0u) {
+        tex1 = textureSample(t_diffuse1, s_diffuse1, in.uv1);
+    }
     let backdrop_uv = clamp(in.clip_pos.xy * u.water_params.zw, vec2<f32>(0.002), vec2<f32>(0.998));
-    let backdrop_sample = textureSample(t_diffuse1, s_diffuse1, backdrop_uv);
+    var backdrop_sample = vec4<f32>(1.0);
+    if (u.water_params.y > 0.5 && u.water_params.y < 5.5) {
+        backdrop_sample = textureSample(t_diffuse1, s_diffuse1, backdrop_uv);
+    }
 
     // Compute screen-space derivatives in uniform control flow before any branches.
     let dpos_dx = dpdx(in.world_pos);
@@ -1201,7 +1223,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 // while cutting terrain texture fetches by 3x at 4K (3 extra taps vs 9).
                 let parallax_amp = 0.0022 * t_pom_fade * smoothstep(0.20, 0.58, vz);
                 let max_uv_shift = clamp(v_tan * parallax_amp, vec2<f32>(-0.0020), vec2<f32>(0.0020));
-                let h0 = dot(tex0.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                let h0 = tex_luma;
                 let pom_uv = in.uv0 - max_uv_shift * (1.0 - h0);
                 let pom_tex0 = textureSampleGrad(t_diffuse, s_diffuse, pom_uv, duv_dx, duv_dy);
                 t_col = eval_combiner(in.raw_color, pom_tex0, tex1).rgb;

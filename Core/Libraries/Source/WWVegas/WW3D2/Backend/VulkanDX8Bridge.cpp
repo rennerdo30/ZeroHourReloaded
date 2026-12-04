@@ -20,15 +20,21 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace {
+
+class ZhrVkD3DDevice8;
 
 std::atomic<bool> g_zhr_mesh_smoothing_enabled{true};
 std::atomic<bool> g_zhr_title_banner_dirty{true};
@@ -37,6 +43,424 @@ std::atomic<bool> g_zhr_terrain_pass_active{false};
 std::atomic<uint32_t> g_zhr_cloth_hint{0u};
 std::atomic<uint64_t> g_zhr_next_buf_id{1};
 std::atomic<uint64_t> g_zhr_frame_counter{1};
+std::atomic<uint32_t> g_zhr_cached_gfx_mode{0u};
+std::atomic<ZhrVkD3DDevice8*> g_active_vk_device{nullptr};
+
+void DeferDestroyVkTexture(ZhrVkD3DDevice8* device, uint32_t handle);
+
+struct ZhrFramePacket
+{
+    struct ClearEvent
+    {
+        uint32_t byte_offset{0};
+        bool clear_color{false};
+        bool clear_depth{false};
+        float r{0.0f}, g{0.0f}, b{0.0f}, a{1.0f};
+        float depth{1.0f};
+        uint32_t stencil{0};
+    };
+
+    struct WindImpulse
+    {
+        float x, y, z, strength;
+    };
+
+    bool has_frame{false};
+    bool sync_wait{false};
+    bool has_shader_time{false};
+    float shader_time{0.0f};
+    bool has_capture{false};
+    std::string capture_png;
+    std::string capture_stats;
+    std::vector<WindImpulse> wind_impulses;
+    std::vector<ClearEvent> clears;
+    std::vector<uint8_t> bytes;
+    std::vector<uint32_t> destroy_buffers;
+    std::vector<uint32_t> destroy_textures;
+
+    void Reset()
+    {
+        has_frame = false;
+        sync_wait = false;
+        has_shader_time = false;
+        shader_time = 0.0f;
+        has_capture = false;
+        capture_png.clear();
+        capture_stats.clear();
+        wind_impulses.clear();
+        clears.clear();
+        bytes.clear();
+        destroy_buffers.clear();
+        destroy_textures.clear();
+    }
+
+    inline void EmitU32(uint32_t op, uint32_t val)
+    {
+        const uint32_t pair[2] = {op, val};
+        const size_t old_sz = bytes.size();
+        bytes.resize(old_sz + sizeof(pair));
+        std::memcpy(bytes.data() + old_sz, pair, sizeof(pair));
+    }
+
+    inline void EmitFloat(uint32_t op, float val)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(float));
+        EmitU32(op, bits);
+    }
+
+    inline void EmitFloats(uint32_t op, const float* vals, size_t count)
+    {
+        const size_t old_sz = bytes.size();
+        bytes.resize(old_sz + 4u + count * sizeof(float));
+        uint8_t* p = bytes.data() + old_sz;
+        std::memcpy(p, &op, 4u);
+        std::memcpy(p + 4u, vals, count * sizeof(float));
+    }
+
+    template <typename T>
+    inline void EmitStruct(uint32_t op, const T& payload)
+    {
+        static_assert((sizeof(T) & 3u) == 0u, "Batch payload must be 4-byte aligned");
+        const size_t old_sz = bytes.size();
+        bytes.resize(old_sz + 4u + sizeof(T));
+        uint8_t* p = bytes.data() + old_sz;
+        std::memcpy(p, &op, 4u);
+        std::memcpy(p + 4u, &payload, sizeof(T));
+    }
+
+    inline void EmitStageTransform(uint32_t stage, uint32_t mode, uint32_t src_idx, const float* mat)
+    {
+        const ZhrCmdStageTransform hdr{stage, mode, src_idx, mat != nullptr ? 1u : 0u};
+        const uint32_t op = ZHR_CMD_SET_STAGE_TRANSFORM;
+        const size_t mat_bytes = mat != nullptr ? (16u * sizeof(float)) : 0u;
+        const size_t old_sz = bytes.size();
+        bytes.resize(old_sz + 4u + sizeof(hdr) + mat_bytes);
+        uint8_t* p = bytes.data() + old_sz;
+        std::memcpy(p, &op, 4u);
+        std::memcpy(p + 4u, &hdr, sizeof(hdr));
+        if (mat != nullptr)
+        {
+            std::memcpy(p + 4u + sizeof(hdr), mat, mat_bytes);
+        }
+    }
+
+    inline void EmitDrawIndexed(
+        uint32_t vb,
+        uint32_t ib,
+        uint32_t index_count,
+        uint32_t first_index,
+        int32_t vertex_offset,
+        const float* world_mat16)
+    {
+        if (world_mat16 != nullptr)
+        {
+            ZhrCmdDrawIndexedWorld cmd{};
+            cmd.draw = ZhrCmdDrawIndexed{vb, ib, index_count, first_index, vertex_offset};
+            std::memcpy(cmd.world, world_mat16, 16u * sizeof(float));
+            EmitStruct(ZHR_CMD_DRAW_INDEXED_WORLD, cmd);
+        }
+        else
+        {
+            const ZhrCmdDrawIndexed cmd{vb, ib, index_count, first_index, vertex_offset};
+            EmitStruct(ZHR_CMD_DRAW_INDEXED, cmd);
+        }
+    }
+
+    inline ZhrVertexWw3d* ReserveDrawWw3dDirect(
+        uint32_t vcount,
+        const uint16_t* indices,
+        uint32_t icount,
+        const float* world_mat16)
+    {
+        static_assert(sizeof(ZhrVertexWw3d) == 56u, "ZhrVertexWw3d must be 56 bytes");
+        const size_t vbytes = static_cast<size_t>(vcount) * sizeof(ZhrVertexWw3d);
+        const size_t ibytes = static_cast<size_t>(icount) * sizeof(uint16_t);
+        const size_t ipad = (icount & 1u) ? 2u : 0u;
+        const size_t old_sz = bytes.size();
+        uint8_t* vptr = nullptr;
+        if (world_mat16 != nullptr)
+        {
+            const uint32_t op = ZHR_CMD_DRAW_WW3D_WORLD;
+            ZhrCmdDrawWw3dWorld hdr{};
+            hdr.draw = ZhrCmdDrawWw3d{vcount, icount};
+            std::memcpy(hdr.world, world_mat16, 16u * sizeof(float));
+            bytes.resize(old_sz + 4u + sizeof(hdr) + vbytes + ibytes + ipad);
+            uint8_t* p = bytes.data() + old_sz;
+            std::memcpy(p, &op, 4u); p += 4u;
+            std::memcpy(p, &hdr, sizeof(hdr)); p += sizeof(hdr);
+            vptr = p;
+            p += vbytes;
+            if (ibytes) { std::memcpy(p, indices, ibytes); p += ibytes; }
+            if (ipad) { p[0] = 0; p[1] = 0; }
+        }
+        else
+        {
+            const uint32_t op = ZHR_CMD_DRAW_WW3D;
+            const ZhrCmdDrawWw3d hdr{vcount, icount};
+            bytes.resize(old_sz + 4u + sizeof(hdr) + vbytes + ibytes + ipad);
+            uint8_t* p = bytes.data() + old_sz;
+            std::memcpy(p, &op, 4u); p += 4u;
+            std::memcpy(p, &hdr, sizeof(hdr)); p += sizeof(hdr);
+            vptr = p;
+            p += vbytes;
+            if (ibytes) { std::memcpy(p, indices, ibytes); p += ibytes; }
+            if (ipad) { p[0] = 0; p[1] = 0; }
+        }
+        return reinterpret_cast<ZhrVertexWw3d*>(vptr);
+    }
+
+    inline void EmitDrawWw3d(
+        const ZhrVertexWw3d* verts,
+        uint32_t vcount,
+        const uint16_t* indices,
+        uint32_t icount,
+        const float* world_mat16)
+    {
+        static_assert(sizeof(ZhrVertexWw3d) == 56u, "ZhrVertexWw3d must be 56 bytes");
+        const size_t vbytes = static_cast<size_t>(vcount) * sizeof(ZhrVertexWw3d);
+        const size_t ibytes = static_cast<size_t>(icount) * sizeof(uint16_t);
+        const size_t ipad = (icount & 1u) ? 2u : 0u;
+        if (world_mat16 != nullptr)
+        {
+            const uint32_t op = ZHR_CMD_DRAW_WW3D_WORLD;
+            ZhrCmdDrawWw3dWorld hdr{};
+            hdr.draw = ZhrCmdDrawWw3d{vcount, icount};
+            std::memcpy(hdr.world, world_mat16, 16u * sizeof(float));
+            const size_t old_sz = bytes.size();
+            bytes.resize(old_sz + 4u + sizeof(hdr) + vbytes + ibytes + ipad);
+            uint8_t* p = bytes.data() + old_sz;
+            std::memcpy(p, &op, 4u); p += 4u;
+            std::memcpy(p, &hdr, sizeof(hdr)); p += sizeof(hdr);
+            if (vbytes) { std::memcpy(p, verts, vbytes); p += vbytes; }
+            if (ibytes) { std::memcpy(p, indices, ibytes); p += ibytes; }
+            if (ipad) { p[0] = 0; p[1] = 0; }
+        }
+        else
+        {
+            const uint32_t op = ZHR_CMD_DRAW_WW3D;
+            const ZhrCmdDrawWw3d hdr{vcount, icount};
+            const size_t old_sz = bytes.size();
+            bytes.resize(old_sz + 4u + sizeof(hdr) + vbytes + ibytes + ipad);
+            uint8_t* p = bytes.data() + old_sz;
+            std::memcpy(p, &op, 4u); p += 4u;
+            std::memcpy(p, &hdr, sizeof(hdr)); p += sizeof(hdr);
+            if (vbytes) { std::memcpy(p, verts, vbytes); p += vbytes; }
+            if (ibytes) { std::memcpy(p, indices, ibytes); p += ibytes; }
+            if (ipad) { p[0] = 0; p[1] = 0; }
+        }
+    }
+};
+
+class ZhrVkRenderThread
+{
+public:
+    static constexpr size_t kSlots = 2u;
+
+    void Start(bool enabled)
+    {
+        m_enabled = enabled;
+        for (size_t i = 0; i < kSlots; ++i)
+        {
+            m_slots[i].bytes.reserve(512u * 1024u);
+            m_slots[i].clears.reserve(4u);
+            m_slots[i].destroy_buffers.reserve(32u);
+            m_slots[i].destroy_textures.reserve(8u);
+        }
+        if (m_enabled)
+        {
+            m_stop = false;
+            m_submit_seq = 0;
+            m_complete_seq = 0;
+            m_worker = std::thread(&ZhrVkRenderThread::WorkerLoop, this);
+        }
+    }
+
+    void Stop()
+    {
+        if (m_worker.joinable())
+        {
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_stop = true;
+            }
+            m_cv_rt.notify_one();
+            m_worker.join();
+        }
+    }
+
+    ~ZhrVkRenderThread()
+    {
+        Stop();
+    }
+
+    bool IsEnabled() const noexcept { return m_enabled; }
+
+    ZhrFramePacket* AcquireWritePacket()
+    {
+        if (!m_enabled)
+        {
+            m_slots[0].Reset();
+            return &m_slots[0];
+        }
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_cv_main.wait(lk, [this]() { return (m_submit_seq - m_complete_seq) < kSlots; });
+        ZhrFramePacket& pkt = m_slots[m_submit_seq % kSlots];
+        pkt.Reset();
+        return &pkt;
+    }
+
+    void SubmitPacket(bool wait_for_complete)
+    {
+        if (!m_enabled)
+        {
+            ExecutePacket(m_slots[0]);
+            return;
+        }
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            seq = ++m_submit_seq;
+        }
+        m_cv_rt.notify_one();
+        if (wait_for_complete)
+        {
+            std::unique_lock<std::mutex> lk(m_mtx);
+            m_cv_main.wait(lk, [this, seq]() { return m_complete_seq >= seq; });
+        }
+    }
+
+    void Drain()
+    {
+        if (!m_enabled) return;
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_cv_main.wait(lk, [this]() { return m_complete_seq == m_submit_seq; });
+    }
+
+    bool GetLastFrameStats(ZhrVkFrameStats* out_stats)
+    {
+        if (!out_stats) return false;
+        std::lock_guard<std::mutex> lk(m_stats_mtx);
+        if (!m_has_stats) return false;
+        *out_stats = m_last_stats;
+        return true;
+    }
+
+private:
+    void ExecutePacket(const ZhrFramePacket& pkt)
+    {
+        for (const auto& w : pkt.wind_impulses)
+        {
+            zhr_vk_add_wind_impulse(w.x, w.y, w.z, w.strength);
+        }
+        if (pkt.has_shader_time)
+        {
+            zhr_vk_set_shader_time_override(pkt.shader_time);
+        }
+        if (pkt.has_capture)
+        {
+            zhr_vk_request_capture(
+                pkt.capture_png.empty() ? nullptr : pkt.capture_png.c_str(),
+                pkt.capture_stats.empty() ? nullptr : pkt.capture_stats.c_str());
+        }
+        if (pkt.has_frame)
+        {
+            zhr_vk_begin_frame();
+            uint32_t cursor = 0;
+            const uint8_t* base = pkt.bytes.data();
+            const uint32_t total = static_cast<uint32_t>(pkt.bytes.size());
+            for (const auto& ce : pkt.clears)
+            {
+                if (ce.byte_offset > cursor && ce.byte_offset <= total)
+                {
+                    zhr_vk_execute_batch(base + cursor, ce.byte_offset - cursor);
+                    cursor = ce.byte_offset;
+                }
+                zhr_vk_clear(
+                    ce.clear_color,
+                    ce.clear_depth,
+                    ce.r,
+                    ce.g,
+                    ce.b,
+                    ce.a,
+                    ce.depth,
+                    ce.stencil);
+            }
+            if (cursor < total)
+            {
+                zhr_vk_execute_batch(base + cursor, total - cursor);
+            }
+            // Retire buffers/textures while active_frame is Some (zero device_wait_idle!).
+            for (uint32_t id : pkt.destroy_buffers)
+            {
+                zhr_vk_destroy_buffer(id);
+            }
+            for (uint32_t id : pkt.destroy_textures)
+            {
+                zhr_vk_destroy_texture(id);
+            }
+            zhr_vk_end_frame();
+
+            ZhrVkFrameStats st{};
+            if (zhr_vk_get_last_frame_stats(&st))
+            {
+                std::lock_guard<std::mutex> lk(m_stats_mtx);
+                m_last_stats = st;
+                m_has_stats = true;
+            }
+        }
+        else
+        {
+            for (uint32_t id : pkt.destroy_buffers)
+            {
+                zhr_vk_destroy_buffer(id);
+            }
+            for (uint32_t id : pkt.destroy_textures)
+            {
+                zhr_vk_destroy_texture(id);
+            }
+        }
+    }
+
+    void WorkerLoop()
+    {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        uint64_t next_seq = 0;
+        for (;;)
+        {
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv_rt.wait(lk, [this, next_seq]() { return m_submit_seq > next_seq || m_stop; });
+                if (m_submit_seq <= next_seq && m_stop)
+                {
+                    break;
+                }
+            }
+            const ZhrFramePacket& pkt = m_slots[next_seq % kSlots];
+            ExecutePacket(pkt);
+            ++next_seq;
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_complete_seq = next_seq;
+            }
+            m_cv_main.notify_all();
+        }
+    }
+
+    bool m_enabled{false};
+    ZhrFramePacket m_slots[kSlots];
+    std::thread m_worker;
+    std::mutex m_mtx;
+    std::condition_variable m_cv_rt;
+    std::condition_variable m_cv_main;
+    uint64_t m_submit_seq{0};
+    uint64_t m_complete_seq{0};
+    bool m_stop{false};
+
+    std::mutex m_stats_mtx;
+    ZhrVkFrameStats m_last_stats{};
+    bool m_has_stats{false};
+};
 
 struct ZhrTerrainHeightmapState
 {
@@ -781,7 +1205,7 @@ public:
     {
         if (m_vk_handle != 0)
         {
-            zhr_vk_destroy_texture(m_vk_handle);
+            DeferDestroyVkTexture(m_device, m_vk_handle);
             m_vk_handle = 0;
         }
         for (ZhrVkSurface8* s : m_surfaces)
@@ -906,7 +1330,7 @@ public:
 
         if (m_vk_handle != 0)
         {
-            zhr_vk_destroy_texture(m_vk_handle);
+            DeferDestroyVkTexture(m_device, m_vk_handle);
             m_vk_handle = 0;
         }
 
@@ -1355,6 +1779,41 @@ public:
     uint64_t Generation() const { return m_generation; }
     uint64_t LastMutatedFrame() const { return m_last_mutated_frame; }
 
+    bool TryGetCachedTerrainSig(
+        uint32_t v0_idx,
+        uint32_t v_cnt,
+        uint32_t stride,
+        DWORD fvf,
+        uint64_t& out_bounds,
+        uint64_t& out_attr_sig) const
+    {
+        if (m_sig_gen == m_generation && m_sig_v0 == v0_idx &&
+            m_sig_vcnt == v_cnt && m_sig_stride == stride && m_sig_fvf == fvf)
+        {
+            out_bounds = m_sig_bounds;
+            out_attr_sig = m_sig_attr;
+            return true;
+        }
+        return false;
+    }
+
+    void StoreCachedTerrainSig(
+        uint32_t v0_idx,
+        uint32_t v_cnt,
+        uint32_t stride,
+        DWORD fvf,
+        uint64_t bounds,
+        uint64_t attr_sig) const
+    {
+        m_sig_gen = m_generation;
+        m_sig_v0 = v0_idx;
+        m_sig_vcnt = v_cnt;
+        m_sig_stride = stride;
+        m_sig_fvf = fvf;
+        m_sig_bounds = bounds;
+        m_sig_attr = attr_sig;
+    }
+
 private:
     std::atomic<ULONG> m_ref_count{1};
     ZhrVkD3DDevice8* m_device;
@@ -1365,6 +1824,13 @@ private:
     uint64_t m_id{g_zhr_next_buf_id.fetch_add(1, std::memory_order_relaxed)};
     uint64_t m_generation{1};
     uint64_t m_last_mutated_frame{0};
+    mutable uint64_t m_sig_gen{0};
+    mutable uint32_t m_sig_v0{0};
+    mutable uint32_t m_sig_vcnt{0};
+    mutable uint32_t m_sig_stride{0};
+    mutable DWORD m_sig_fvf{0};
+    mutable uint64_t m_sig_bounds{0};
+    mutable uint64_t m_sig_attr{0};
     std::vector<uint8_t> m_data;
 };
 
@@ -1555,10 +2021,35 @@ public:
             std::snprintf(m_perf_log_path, sizeof(m_perf_log_path), "%s", plog);
             m_perf_enabled = true;
         }
+
+        const char* rt_env = std::getenv("ZHR_VK_RENDER_THREAD");
+        const bool enable_rt = (rt_env == nullptr || rt_env[0] == '\0' || rt_env[0] != '0');
+        m_render_thread.Start(enable_rt);
+        g_zhr_cached_gfx_mode.store(zhr_vk_get_graphics_mode(), std::memory_order_relaxed);
+        g_active_vk_device.store(this, std::memory_order_release);
     }
 
     ~ZhrVkD3DDevice8()
     {
+        g_active_vk_device.store(nullptr, std::memory_order_release);
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_render_thread.SubmitPacket(true);
+            m_active_packet = nullptr;
+            m_frame_active = false;
+        }
+        m_render_thread.Drain();
+        m_render_thread.Stop();
+        for (uint32_t id : m_pending_destroy_buffers)
+        {
+            zhr_vk_destroy_buffer(id);
+        }
+        m_pending_destroy_buffers.clear();
+        for (uint32_t id : m_pending_destroy_textures)
+        {
+            zhr_vk_destroy_texture(id);
+        }
+        m_pending_destroy_textures.clear();
         if (zhr_vk_is_frame_active())
         {
             zhr_vk_end_frame();
@@ -1581,6 +2072,129 @@ public:
         zhr_vk_shutdown();
 
         if (m_parent_d3d) { m_parent_d3d->Release(); m_parent_d3d = nullptr; }
+    }
+
+    void SetMaterialHint(uint32_t hint)
+    {
+        m_desired_material_hint = hint;
+        if (m_frame_active && m_active_packet != nullptr && m_pushed_material_hint != hint)
+        {
+            m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, hint);
+            m_pushed_material_hint = hint;
+        }
+    }
+
+    void DeferDestroyBuffer(uint32_t id)
+    {
+        if (id == 0u) return;
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_active_packet->destroy_buffers.push_back(id);
+        }
+        else
+        {
+            m_pending_destroy_buffers.push_back(id);
+        }
+    }
+
+    void DeferDestroyTexture(uint32_t id)
+    {
+        if (id == 0u) return;
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_active_packet->destroy_textures.push_back(id);
+        }
+        else
+        {
+            m_pending_destroy_textures.push_back(id);
+        }
+    }
+
+    void RequestCapture(const char* png_path, const char* stats_path)
+    {
+        if (png_path == nullptr || png_path[0] == '\0') return;
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_active_packet->has_capture = true;
+            m_active_packet->capture_png = png_path;
+            m_active_packet->capture_stats = (stats_path != nullptr) ? stats_path : "";
+            m_active_packet->sync_wait = true;
+        }
+        else
+        {
+            m_pending_capture = true;
+            m_pending_capture_png = png_path;
+            m_pending_capture_stats = (stats_path != nullptr) ? stats_path : "";
+        }
+    }
+
+    void SetShaderTimeOverride(float seconds)
+    {
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_active_packet->has_shader_time = true;
+            m_active_packet->shader_time = seconds;
+        }
+        else
+        {
+            m_pending_shader_time = true;
+            m_pending_shader_time_val = seconds;
+        }
+    }
+
+    void AddWindImpulse(float x, float y, float z, float strength)
+    {
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_active_packet->wind_impulses.push_back({x, y, z, strength});
+        }
+        else
+        {
+            m_pending_wind_impulses.push_back({x, y, z, strength});
+        }
+    }
+
+    void DrainRenderThread()
+    {
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            m_render_thread.SubmitPacket(true);
+            m_active_packet = nullptr;
+            m_frame_active = false;
+        }
+        else
+        {
+            m_render_thread.Drain();
+        }
+    }
+
+    bool GetLastFrameStats(ZhrVkFrameStats* out_stats)
+    {
+        if (m_render_thread.GetLastFrameStats(out_stats))
+        {
+            return true;
+        }
+        return zhr_vk_get_last_frame_stats(out_stats);
+    }
+
+    void SetGraphicsModeSynced(uint32_t mode, bool pbr, bool post_fx, bool remaster_tex)
+    {
+        DrainRenderThread();
+        zhr_vk_set_graphics_mode(mode, pbr, post_fx);
+        zhr_vk_set_remaster_textures(remaster_tex);
+        g_zhr_cached_gfx_mode.store(zhr_vk_get_graphics_mode(), std::memory_order_relaxed);
+    }
+
+    void SetFreezeTimeSynced(bool frozen)
+    {
+        DrainRenderThread();
+        zhr_vk_set_freeze_time(frozen);
+    }
+
+    void SetWireframeSynced(bool enabled)
+    {
+        DrainRenderThread();
+        zhr_vk_set_wireframe(enabled);
     }
 
     STDMETHOD(QueryInterface)(REFIID, void** ppvObj) override { if (ppvObj) *ppvObj = nullptr; return E_NOINTERFACE; }
@@ -1632,10 +2246,8 @@ public:
     STDMETHOD(Reset)(D3DPRESENT_PARAMETERS* pPresentationParameters) override
     {
         if (!pPresentationParameters) return D3DERR_INVALIDCALL;
-        if (zhr_vk_is_frame_active())
-        {
-            zhr_vk_end_frame();
-        }
+        DrainRenderThread();
+        ResetFfiShadowCache();
         m_pp = *pPresentationParameters;
         m_width = m_pp.BackBufferWidth > 0 ? m_pp.BackBufferWidth : m_width;
         m_height = m_pp.BackBufferHeight > 0 ? m_pp.BackBufferHeight : m_height;
@@ -1648,9 +2260,12 @@ public:
     {
         PollGraphicsHotkeys();
         const auto t_end0 = m_perf_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (zhr_vk_is_frame_active())
+        if (m_frame_active && m_active_packet != nullptr)
         {
-            zhr_vk_end_frame();
+            const bool sync_wait = m_active_packet->sync_wait;
+            m_render_thread.SubmitPacket(sync_wait);
+            m_active_packet = nullptr;
+            m_frame_active = false;
         }
         if (m_perf_enabled)
         {
@@ -1868,13 +2483,17 @@ public:
     STDMETHOD(Clear)(DWORD /*Count*/, CONST D3DRECT* /*pRects*/, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil) override
     {
         EnsureFrameBegun();
-        const bool clear_color = (Flags & D3DCLEAR_TARGET) != 0;
-        const bool clear_z = (Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) != 0;
-        const float r = static_cast<float>((Color >> 16) & 0xFF) / 255.0f;
-        const float g = static_cast<float>((Color >> 8) & 0xFF) / 255.0f;
-        const float b = static_cast<float>(Color & 0xFF) / 255.0f;
-        const float a = static_cast<float>((Color >> 24) & 0xFF) / 255.0f;
-        zhr_vk_clear(clear_color, clear_z, r, g, b, a, Z, Stencil);
+        ZhrFramePacket::ClearEvent ce{};
+        ce.byte_offset = static_cast<uint32_t>(m_active_packet->bytes.size());
+        ce.clear_color = (Flags & D3DCLEAR_TARGET) != 0;
+        ce.clear_depth = (Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) != 0;
+        ce.r = static_cast<float>((Color >> 16) & 0xFF) / 255.0f;
+        ce.g = static_cast<float>((Color >> 8) & 0xFF) / 255.0f;
+        ce.b = static_cast<float>(Color & 0xFF) / 255.0f;
+        ce.a = static_cast<float>((Color >> 24) & 0xFF) / 255.0f;
+        ce.depth = Z;
+        ce.stencil = Stencil;
+        m_active_packet->clears.push_back(ce);
         return D3D_OK;
     }
 
@@ -1883,22 +2502,35 @@ public:
         if (!pMatrix) return D3DERR_INVALIDCALL;
         if (State == D3DTS_WORLD)
         {
-            m_world = *pMatrix;
-            zhr_vk_set_transform(0, &m_world.m[0][0]);
+            if (std::memcmp(&m_world, pMatrix, sizeof(D3DMATRIX)) != 0)
+            {
+                m_world = *pMatrix;
+                m_world_dirty = true;
+            }
         }
         else if (State == D3DTS_VIEW)
         {
-            m_view = *pMatrix;
-            zhr_vk_set_transform(1, &m_view.m[0][0]);
+            if (std::memcmp(&m_view, pMatrix, sizeof(D3DMATRIX)) != 0)
+            {
+                m_view = *pMatrix;
+                m_view_dirty = true;
+            }
         }
         else if (State == D3DTS_PROJECTION)
         {
-            m_proj = *pMatrix;
-            zhr_vk_set_transform(2, &m_proj.m[0][0]);
+            if (std::memcmp(&m_proj, pMatrix, sizeof(D3DMATRIX)) != 0)
+            {
+                m_proj = *pMatrix;
+                m_proj_dirty = true;
+            }
         }
         else if (State >= D3DTS_TEXTURE0 && State <= D3DTS_TEXTURE3)
         {
-            m_tex_matrix[State - D3DTS_TEXTURE0] = *pMatrix;
+            if (std::memcmp(&m_tex_matrix[State - D3DTS_TEXTURE0], pMatrix, sizeof(D3DMATRIX)) != 0)
+            {
+                m_tex_matrix[State - D3DTS_TEXTURE0] = *pMatrix;
+                m_sync_state_dirty = true;
+            }
         }
         return D3D_OK;
     }
@@ -1935,14 +2567,20 @@ public:
     STDMETHOD(SetViewport)(CONST D3DVIEWPORT8* pViewport) override
     {
         if (!pViewport) return D3DERR_INVALIDCALL;
+        if (m_frame_active && std::memcmp(&m_viewport, pViewport, sizeof(D3DVIEWPORT8)) == 0)
+            return D3D_OK;
         m_viewport = *pViewport;
-        zhr_vk_set_viewport(
-            m_viewport.X,
-            m_viewport.Y,
-            m_viewport.Width,
-            m_viewport.Height,
-            m_viewport.MinZ,
-            m_viewport.MaxZ);
+        if (m_frame_active && m_active_packet != nullptr)
+        {
+            const ZhrCmdViewport vp{
+                m_viewport.X,
+                m_viewport.Y,
+                m_viewport.Width,
+                m_viewport.Height,
+                m_viewport.MinZ,
+                m_viewport.MaxZ};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_VIEWPORT, vp);
+        }
         return D3D_OK;
     }
     STDMETHOD(GetViewport)(D3DVIEWPORT8* pViewport) override
@@ -1968,10 +2606,22 @@ public:
     {
         if (Index < 4 && pLight)
         {
+            const bool changed = !m_pushed_light_valid[Index] ||
+                std::memcmp(&m_lights[Index], pLight, sizeof(D3DLIGHT8)) != 0;
             m_lights[Index] = *pLight;
-            if (m_light_enabled[Index])
+            if (m_light_enabled[Index] && changed)
             {
-                PushLightToVulkan(Index);
+                if (m_frame_active && m_active_packet != nullptr)
+                {
+                    PushLightToVulkan(Index);
+                    m_pushed_light_valid[Index] = true;
+                    m_pushed_light_enabled[Index] = true;
+                    m_pending_light[Index] = false;
+                }
+                else
+                {
+                    m_pending_light[Index] = true;
+                }
             }
         }
         return D3D_OK;
@@ -1986,14 +2636,28 @@ public:
     {
         if (Index < 4)
         {
-            m_light_enabled[Index] = (Enable != FALSE);
-            if (m_light_enabled[Index])
+            const bool en = (Enable != FALSE);
+            m_light_enabled[Index] = en;
+            if (!m_pushed_light_valid[Index] || m_pushed_light_enabled[Index] != en)
             {
-                PushLightToVulkan(Index);
-            }
-            else
-            {
-                zhr_vk_clear_light(Index);
+                if (m_frame_active && m_active_packet != nullptr)
+                {
+                    if (en)
+                    {
+                        PushLightToVulkan(Index);
+                    }
+                    else
+                    {
+                        m_active_packet->EmitU32(ZHR_CMD_CLEAR_LIGHT, Index);
+                    }
+                    m_pushed_light_valid[Index] = true;
+                    m_pushed_light_enabled[Index] = en;
+                    m_pending_light[Index] = false;
+                }
+                else
+                {
+                    m_pending_light[Index] = true;
+                }
             }
         }
         return D3D_OK;
@@ -2017,13 +2681,28 @@ public:
         const uint32_t idx = static_cast<uint32_t>(State);
         if (idx < 256)
         {
-            m_render_states[idx] = Value;
-            if (State == D3DRS_AMBIENT)
+            const DWORD prev = m_render_states[idx];
+            if (prev != Value)
             {
-                const float r = static_cast<float>((Value >> 16) & 0xFF) / 255.0f;
-                const float g = static_cast<float>((Value >> 8) & 0xFF) / 255.0f;
-                const float b = static_cast<float>(Value & 0xFF) / 255.0f;
-                zhr_vk_set_ambient(r, g, b);
+                m_render_states[idx] = Value;
+                m_sync_state_dirty = true;
+            }
+            if (State == D3DRS_AMBIENT && (!m_pushed_ambient_valid || prev != Value))
+            {
+                if (m_frame_active && m_active_packet != nullptr)
+                {
+                    const float rgb[3] = {
+                        static_cast<float>((Value >> 16) & 0xFF) / 255.0f,
+                        static_cast<float>((Value >> 8) & 0xFF) / 255.0f,
+                        static_cast<float>(Value & 0xFF) / 255.0f};
+                    m_active_packet->EmitFloats(ZHR_CMD_SET_AMBIENT, rgb, 3u);
+                    m_pushed_ambient_valid = true;
+                    m_pending_ambient = false;
+                }
+                else
+                {
+                    m_pending_ambient = true;
+                }
             }
         }
         return D3D_OK;
@@ -2060,9 +2739,11 @@ public:
     STDMETHOD(SetTexture)(DWORD Stage, IDirect3DBaseTexture8* pTexture) override
     {
         if (Stage >= 8) return D3D_OK;
+        if (m_textures[Stage] == pTexture) return D3D_OK;
         if (pTexture) pTexture->AddRef();
         if (m_textures[Stage]) m_textures[Stage]->Release();
         m_textures[Stage] = pTexture;
+        if (Stage < 2) m_sync_state_dirty = true;
         return D3D_OK;
     }
 
@@ -2076,7 +2757,11 @@ public:
     {
         if (Stage < 8 && static_cast<uint32_t>(Type) < 32)
         {
-            m_tss[Stage][static_cast<uint32_t>(Type)] = Value;
+            if (m_tss[Stage][static_cast<uint32_t>(Type)] != Value)
+            {
+                m_tss[Stage][static_cast<uint32_t>(Type)] = Value;
+                if (Stage < 2) m_sync_state_dirty = true;
+            }
         }
         return D3D_OK;
     }
@@ -2150,7 +2835,7 @@ public:
             terrain_pass_active &&
             PrimitiveType == D3DPT_TRIANGLELIST &&
             primCount >= 2u &&
-            primCount <= 4096u &&
+            primCount <= 24000u &&
             NumVertices >= 3u;
         const bool buffers_stable =
             !is_dynamic_vb &&
@@ -2181,7 +2866,7 @@ public:
             }();
             (void)s_mesh_env_init;
 
-            const uint32_t gfx_packed = zhr_vk_get_graphics_mode();
+            const uint32_t gfx_packed = m_cached_gfx_mode;
             const bool remaster_active = (gfx_packed & 0x3u) != 0u;
             const bool mesh_smooth_on = g_zhr_mesh_smoothing_enabled.load(std::memory_order_relaxed) && remaster_active;
             const bool is_stencil_only_pass =
@@ -2207,7 +2892,7 @@ public:
                 g_zhr_terrain_hm.width >= 4 &&
                 g_zhr_terrain_hm.height >= 4 &&
                 PrimitiveType == D3DPT_TRIANGLELIST &&
-                primCount >= 2u && primCount <= 4096u)
+                primCount >= 2u && primCount <= 24000u)
             {
                 tess_mode = 2u;
                 extra_key = g_zhr_terrain_hm.generation;
@@ -2248,39 +2933,42 @@ public:
                 const size_t byte_end = byte0 + static_cast<size_t>(v_cnt) * stride;
                 if (byte_end <= m_streams[0]->Size())
                 {
-                    const uint8_t* base_p = m_streams[0]->Data() + byte0;
-                    const float* p0 = reinterpret_cast<const float*>(base_p);
-                    const float* p1 = reinterpret_cast<const float*>(base_p + static_cast<size_t>(v_cnt - 1u) * stride);
-                    const uint64_t qx0 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p0[0] * 10.0f)) & 0xFFFFLL);
-                    const uint64_t qy0 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p0[1] * 10.0f)) & 0xFFFFLL);
-                    const uint64_t qx1 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p1[0] * 10.0f)) & 0xFFFFLL);
-                    const uint64_t qy1 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p1[1] * 10.0f)) & 0xFFFFLL);
-                    const uint64_t world_bounds = (qx0 << 48) | (qy0 << 32) | (qx1 << 16) | qy1;
+                    uint64_t world_bounds = 0u;
+                    uint64_t attr_sig = 0u;
+                    if (!m_streams[0]->TryGetCachedTerrainSig(v0_idx, v_cnt, stride, fvf, world_bounds, attr_sig))
+                    {
+                        const uint8_t* base_p = m_streams[0]->Data() + byte0;
+                        const float* p0 = reinterpret_cast<const float*>(base_p);
+                        const float* p1 = reinterpret_cast<const float*>(base_p + static_cast<size_t>(v_cnt - 1u) * stride);
+                        const uint64_t qx0 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p0[0] * 10.0f)) & 0xFFFFLL);
+                        const uint64_t qy0 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p0[1] * 10.0f)) & 0xFFFFLL);
+                        const uint64_t qx1 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p1[0] * 10.0f)) & 0xFFFFLL);
+                        const uint64_t qy1 = static_cast<uint64_t>(static_cast<int64_t>(std::llround(p1[1] * 10.0f)) & 0xFFFFLL);
+                        world_bounds = (qx0 << 48) | (qy0 << 32) | (qx1 << 16) | qy1;
 
-                    // Fast ~0.3us FNV-1a hash over vertex colors + corner UVs/Z so dynamic lighting or
-                    // atlas/crater changes never serve stale vertex attributes.
-                    uint32_t diff_off = 12u;
-                    if (has_normal) diff_off += 12u;
-                    if (fvf & D3DFVF_PSIZE) diff_off += 4u;
-                    uint64_t attr_sig = 14695981039346656037ULL ^ world_bounds;
-                    if (has_diffuse && diff_off + 4u <= stride)
-                    {
-                        for (uint32_t k = 0; k < v_cnt; ++k)
+                        uint32_t diff_off = 12u;
+                        if (has_normal) diff_off += 12u;
+                        if (fvf & D3DFVF_PSIZE) diff_off += 4u;
+                        attr_sig = 14695981039346656037ULL ^ world_bounds;
+                        if (has_diffuse && diff_off + 4u <= stride)
                         {
-                            const uint32_t argb = *reinterpret_cast<const uint32_t*>(base_p + static_cast<size_t>(k) * stride + diff_off);
-                            attr_sig = (attr_sig ^ argb) * 1099511628211ULL;
+                            for (uint32_t k = 0; k < v_cnt; ++k)
+                            {
+                                const uint32_t argb = *reinterpret_cast<const uint32_t*>(base_p + static_cast<size_t>(k) * stride + diff_off);
+                                attr_sig = (attr_sig ^ argb) * 1099511628211ULL;
+                            }
                         }
-                    }
-                    // Mix in first, middle, and last full vertex bytes (catches UV/Z changes).
-                    const uint32_t sample_idxs[3] = {0u, v_cnt / 2u, v_cnt - 1u};
-                    for (uint32_t si : sample_idxs)
-                    {
-                        const uint32_t* vw = reinterpret_cast<const uint32_t*>(base_p + static_cast<size_t>(si) * stride);
-                        const uint32_t wcnt = stride / 4u;
-                        for (uint32_t wi = 0; wi < wcnt; ++wi)
+                        const uint32_t sample_idxs[3] = {0u, v_cnt / 2u, v_cnt - 1u};
+                        for (uint32_t si : sample_idxs)
                         {
-                            attr_sig = (attr_sig ^ vw[wi]) * 1099511628211ULL;
+                            const uint32_t* vw = reinterpret_cast<const uint32_t*>(base_p + static_cast<size_t>(si) * stride);
+                            const uint32_t wcnt = stride / 4u;
+                            for (uint32_t wi = 0; wi < wcnt; ++wi)
+                            {
+                                attr_sig = (attr_sig ^ vw[wi]) * 1099511628211ULL;
+                            }
                         }
+                        m_streams[0]->StoreCachedTerrainSig(v0_idx, v_cnt, stride, fvf, world_bounds, attr_sig);
                     }
 
                     static_key.vb_id = 0x7E44A10000000000ULL;
@@ -2319,21 +3007,39 @@ public:
 
             if (static_key_ptr != nullptr)
             {
-                auto it = m_static_gpu_cache.find(static_key);
-                if (it != m_static_gpu_cache.end())
+                const size_t fast_slot = StaticDrawKeyHash{}(static_key) & (kStaticFastCacheSize - 1u);
+                StaticFastSlot& slot = m_static_fast_cache[fast_slot];
+                CachedGpuMesh* hit = nullptr;
+                if (slot.mesh != nullptr && slot.key == static_key)
                 {
-                    it->second.last_used_frame = cur_frame;
-                    EnsureFrameBegun();
-                    SyncDrawState(false, tex_count);
-                    const bool push_auto_cloth = (it->second.cloth_hint != 0u && cloth_hint_now == 0u);
-                    if (push_auto_cloth)
+                    hit = slot.mesh;
+                }
+                else
+                {
+                    auto it = m_static_gpu_cache.find(static_key);
+                    if (it != m_static_gpu_cache.end())
                     {
-                        zhr_vk_set_material_hint(it->second.cloth_hint);
+                        hit = &it->second;
+                        slot.key = static_key;
+                        slot.mesh = hit;
                     }
-                    zhr_vk_draw_indexed(it->second.gpu_vb, it->second.gpu_ib, it->second.index_count, 0u, 0);
+                }
+                if (hit != nullptr)
+                {
+                    hit->last_used_frame = cur_frame;
+                    EnsureFrameBegun();
+                    const float* pending_world = nullptr;
+                    SyncDrawState(false, tex_count, &pending_world);
+                    const bool push_auto_cloth = (hit->cloth_hint != 0u && cloth_hint_now == 0u);
                     if (push_auto_cloth)
                     {
-                        zhr_vk_set_material_hint(0u);
+                        m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, hit->cloth_hint);
+                    }
+                    m_active_packet->EmitDrawIndexed(hit->gpu_vb, hit->gpu_ib, hit->index_count, 0u, 0, pending_world);
+                    if (push_auto_cloth)
+                    {
+                        m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, m_desired_material_hint);
+                        m_pushed_material_hint = m_desired_material_hint;
                     }
                     if (m_perf_enabled)
                     {
@@ -2369,6 +3075,29 @@ public:
         if (start_byte + static_cast<size_t>(vert_span) * stride > m_streams[0]->Size())
         {
             return D3D_OK;
+        }
+
+        // Sparse dynamic draw fast path (e.g. SortingRendererClass depth-sorted particle slices):
+        // when a small triangle slice references vertices scattered across a large dynamic VB,
+        // gather-unpack ONLY the `idx_count` referenced vertices instead of unpacking `vert_span`.
+        if (is_dynamic_vb && !is_rhw && !terrain_pass_active &&
+            PrimitiveType == D3DPT_TRIANGLELIST &&
+            vert_span > idx_count && vert_span > 48u && idx_count <= 16384u)
+        {
+            const HRESULT hr_sparse = SubmitSparseDynamicTriangles(
+                m_streams[0]->Data(),
+                m_base_vertex_index,
+                stride,
+                fvf,
+                raw_indices,
+                idx_count);
+            if (m_perf_enabled)
+            {
+                const auto t_sub1 = std::chrono::steady_clock::now();
+                m_perf_submit_ns += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t_sub1 - t_sub0).count());
+            }
+            return hr_sparse;
         }
 
         const HRESULT hr = SubmitDraw(
@@ -2582,18 +3311,124 @@ private:
         }
     }
 
+    void ResetFfiShadowCache()
+    {
+        m_ffi_shadow_valid = false;
+        m_sync_state_dirty = true;
+        m_pushed_is_rhw_xform = false;
+        m_pushed_xform_valid = false;
+        m_world_dirty = true;
+        m_view_dirty = true;
+        m_proj_dirty = true;
+        m_pushed_tex[0] = 0xFFFFFFFFu;
+        m_pushed_tex[1] = 0xFFFFFFFFu;
+        m_pushed_stage_valid[0] = false;
+        m_pushed_stage_valid[1] = false;
+        m_pushed_texgen_valid[0] = false;
+        m_pushed_texgen_valid[1] = false;
+        m_pushed_alpha_ref_valid = false;
+        m_pushed_fog_valid = false;
+        m_pushed_material_hint = 0xFFFFFFFFu;
+    }
+
     void EnsureFrameBegun()
     {
-        if (!zhr_vk_is_frame_active())
+        if (!m_frame_active)
         {
-            zhr_vk_begin_frame();
-            zhr_vk_set_viewport(
+            m_active_packet = m_render_thread.AcquireWritePacket();
+            m_active_packet->has_frame = true;
+            if (!m_pending_destroy_buffers.empty())
+            {
+                m_active_packet->destroy_buffers.insert(
+                    m_active_packet->destroy_buffers.end(),
+                    m_pending_destroy_buffers.begin(),
+                    m_pending_destroy_buffers.end());
+                m_pending_destroy_buffers.clear();
+            }
+            if (!m_pending_destroy_textures.empty())
+            {
+                m_active_packet->destroy_textures.insert(
+                    m_active_packet->destroy_textures.end(),
+                    m_pending_destroy_textures.begin(),
+                    m_pending_destroy_textures.end());
+                m_pending_destroy_textures.clear();
+            }
+            if (!m_pending_wind_impulses.empty())
+            {
+                m_active_packet->wind_impulses.insert(
+                    m_active_packet->wind_impulses.end(),
+                    m_pending_wind_impulses.begin(),
+                    m_pending_wind_impulses.end());
+                m_pending_wind_impulses.clear();
+            }
+            if (m_pending_shader_time)
+            {
+                m_active_packet->has_shader_time = true;
+                m_active_packet->shader_time = m_pending_shader_time_val;
+                m_pending_shader_time = false;
+            }
+            if (m_pending_capture)
+            {
+                m_active_packet->has_capture = true;
+                m_active_packet->capture_png = std::move(m_pending_capture_png);
+                m_active_packet->capture_stats = std::move(m_pending_capture_stats);
+                m_active_packet->sync_wait = true;
+                m_pending_capture = false;
+            }
+
+            m_frame_active = true;
+            m_cached_gfx_mode = g_zhr_cached_gfx_mode.load(std::memory_order_relaxed);
+            ResetFfiShadowCache();
+            const ZhrCmdViewport vp{
                 m_viewport.X,
                 m_viewport.Y,
                 m_viewport.Width,
                 m_viewport.Height,
                 m_viewport.MinZ,
-                m_viewport.MaxZ);
+                m_viewport.MaxZ};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_VIEWPORT, vp);
+            m_active_packet->EmitFloats(ZHR_CMD_SET_WORLD_TRANSFORM, &m_world.m[0][0], 16u);
+            m_active_packet->EmitFloats(ZHR_CMD_SET_VIEW_TRANSFORM, &m_view.m[0][0], 16u);
+            m_active_packet->EmitFloats(ZHR_CMD_SET_PROJ_TRANSFORM, &m_proj.m[0][0], 16u);
+            m_pushed_world = m_world;
+            m_pushed_view = m_view;
+            m_pushed_proj = m_proj;
+            m_pushed_xform_valid = true;
+            m_world_dirty = false;
+            m_view_dirty = false;
+            m_proj_dirty = false;
+            m_pushed_is_rhw_xform = false;
+
+            if (m_pending_ambient)
+            {
+                const DWORD val = m_render_states[D3DRS_AMBIENT];
+                const float rgb[3] = {
+                    static_cast<float>((val >> 16) & 0xFF) / 255.0f,
+                    static_cast<float>((val >> 8) & 0xFF) / 255.0f,
+                    static_cast<float>(val & 0xFF) / 255.0f};
+                m_active_packet->EmitFloats(ZHR_CMD_SET_AMBIENT, rgb, 3u);
+                m_pushed_ambient_valid = true;
+                m_pending_ambient = false;
+            }
+            for (DWORD i = 0; i < 4; ++i)
+            {
+                if (m_pending_light[i])
+                {
+                    if (m_light_enabled[i])
+                    {
+                        PushLightToVulkan(i);
+                    }
+                    else
+                    {
+                        m_active_packet->EmitU32(ZHR_CMD_CLEAR_LIGHT, i);
+                    }
+                    m_pushed_light_valid[i] = true;
+                    m_pushed_light_enabled[i] = m_light_enabled[i];
+                    m_pending_light[i] = false;
+                }
+            }
+            m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, m_desired_material_hint);
+            m_pushed_material_hint = m_desired_material_hint;
         }
     }
 
@@ -2602,18 +3437,20 @@ private:
         const D3DLIGHT8& l = m_lights[index];
         if (l.Type == D3DLIGHT_DIRECTIONAL)
         {
-            zhr_vk_set_directional_light(
+            const ZhrCmdDirectionalLight cmd{
                 index,
                 l.Direction.x, l.Direction.y, l.Direction.z,
-                l.Diffuse.r, l.Diffuse.g, l.Diffuse.b);
+                l.Diffuse.r, l.Diffuse.g, l.Diffuse.b};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_DIRECTIONAL_LIGHT, cmd);
         }
         else if (l.Type == D3DLIGHT_POINT || l.Type == D3DLIGHT_SPOT)
         {
-            zhr_vk_set_point_light(
+            const ZhrCmdPointLight cmd{
                 index,
                 l.Position.x, l.Position.y, l.Position.z,
                 l.Diffuse.r, l.Diffuse.g, l.Diffuse.b,
-                l.Range);
+                l.Range};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_POINT_LIGHT, cmd);
         }
     }
 
@@ -2649,6 +3486,111 @@ private:
         return stride;
     }
 
+    void PushStageStateCached(uint32_t stage, uint32_t cop, uint32_t cargs, uint32_t aop, uint32_t aargs)
+    {
+        if (!m_pushed_stage_valid[stage] ||
+            m_pushed_stage_cop[stage] != cop ||
+            m_pushed_stage_cargs[stage] != cargs ||
+            m_pushed_stage_aop[stage] != aop ||
+            m_pushed_stage_aargs[stage] != aargs)
+        {
+            const ZhrCmdTexCombine cmd{stage, cop, cargs, aop, aargs};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_TEX_COMBINE, cmd);
+            m_pushed_stage_valid[stage] = true;
+            m_pushed_stage_cop[stage] = cop;
+            m_pushed_stage_cargs[stage] = cargs;
+            m_pushed_stage_aop[stage] = aop;
+            m_pushed_stage_aargs[stage] = aargs;
+        }
+    }
+
+    void PushTextureStageCached(uint32_t stage, uint32_t handle)
+    {
+        if (m_pushed_tex[stage] != handle)
+        {
+            m_active_packet->EmitU32(stage == 0u ? ZHR_CMD_SET_TEXTURE : ZHR_CMD_SET_TEXTURE_STAGE1, handle);
+            m_pushed_tex[stage] = handle;
+        }
+    }
+
+    void PushTexGenCached(uint32_t stage, uint32_t mode, uint32_t src_idx, const float* mat)
+    {
+        const bool has_mat = (mat != nullptr);
+        bool same = m_pushed_texgen_valid[stage] &&
+            m_pushed_texgen_mode[stage] == mode &&
+            m_pushed_texgen_src[stage] == src_idx &&
+            m_pushed_texgen_has_mat[stage] == has_mat;
+        if (same && has_mat)
+        {
+            same = (std::memcmp(m_pushed_texgen_mat[stage], mat, 16 * sizeof(float)) == 0);
+        }
+        if (!same)
+        {
+            m_active_packet->EmitStageTransform(stage, mode, src_idx, mat);
+            m_pushed_texgen_valid[stage] = true;
+            m_pushed_texgen_mode[stage] = mode;
+            m_pushed_texgen_src[stage] = src_idx;
+            m_pushed_texgen_has_mat[stage] = has_mat;
+            if (has_mat)
+            {
+                std::memcpy(m_pushed_texgen_mat[stage], mat, 16 * sizeof(float));
+            }
+        }
+    }
+
+    void EnsureTransformsForDraw(bool is_rhw, const float** out_pending_world = nullptr)
+    {
+        static const D3DMATRIX kIdentMat = []() {
+            D3DMATRIX m{};
+            m.m[0][0] = 1.0f; m.m[1][1] = 1.0f; m.m[2][2] = 1.0f; m.m[3][3] = 1.0f;
+            return m;
+        }();
+        const D3DMATRIX& want_world = is_rhw ? kIdentMat : m_world;
+        const D3DMATRIX& want_view  = is_rhw ? kIdentMat : m_view;
+        const D3DMATRIX& want_proj  = is_rhw ? kIdentMat : m_proj;
+
+        if (out_pending_world != nullptr)
+        {
+            *out_pending_world = nullptr;
+        }
+        if (!m_pushed_xform_valid || m_world_dirty || m_pushed_is_rhw_xform != is_rhw)
+        {
+            if (!m_pushed_xform_valid || std::memcmp(&m_pushed_world, &want_world, sizeof(D3DMATRIX)) != 0)
+            {
+                m_pushed_world = want_world;
+                if (out_pending_world != nullptr)
+                {
+                    *out_pending_world = &m_pushed_world.m[0][0];
+                }
+                else
+                {
+                    m_active_packet->EmitFloats(ZHR_CMD_SET_WORLD_TRANSFORM, &m_pushed_world.m[0][0], 16u);
+                }
+            }
+            m_world_dirty = false;
+        }
+        if (!m_pushed_xform_valid || m_view_dirty || m_pushed_is_rhw_xform != is_rhw)
+        {
+            if (!m_pushed_xform_valid || std::memcmp(&m_pushed_view, &want_view, sizeof(D3DMATRIX)) != 0)
+            {
+                m_active_packet->EmitFloats(ZHR_CMD_SET_VIEW_TRANSFORM, &want_view.m[0][0], 16u);
+                m_pushed_view = want_view;
+            }
+            m_view_dirty = false;
+        }
+        if (!m_pushed_xform_valid || m_proj_dirty || m_pushed_is_rhw_xform != is_rhw)
+        {
+            if (!m_pushed_xform_valid || std::memcmp(&m_pushed_proj, &want_proj, sizeof(D3DMATRIX)) != 0)
+            {
+                m_active_packet->EmitFloats(ZHR_CMD_SET_PROJ_TRANSFORM, &want_proj.m[0][0], 16u);
+                m_pushed_proj = want_proj;
+            }
+            m_proj_dirty = false;
+        }
+        m_pushed_is_rhw_xform = is_rhw;
+        m_pushed_xform_valid = true;
+    }
+
     uint32_t BindStageTexture(int stage)
     {
         if (m_textures[stage] != nullptr && m_textures[stage]->GetType() == D3DRTYPE_TEXTURE)
@@ -2658,15 +3600,31 @@ private:
             const bool clamp = (m_tss[stage][D3DTSS_ADDRESSU] == D3DTADDRESS_CLAMP) ||
                                (m_tss[stage][D3DTSS_ADDRESSV] == D3DTADDRESS_CLAMP);
             const uint32_t handle = tex2d->EnsureUploaded(linear, clamp);
-            zhr_vk_set_texture_stage(static_cast<uint32_t>(stage), handle);
+            PushTextureStageCached(static_cast<uint32_t>(stage), handle);
             return handle;
         }
-        zhr_vk_set_texture_stage(static_cast<uint32_t>(stage), 0);
+        PushTextureStageCached(static_cast<uint32_t>(stage), 0);
         return 0;
     }
 
-    void SyncDrawState(bool is_rhw, uint32_t tex_count)
+    void SyncDrawState(bool is_rhw, uint32_t tex_count, const float** out_pending_world = nullptr)
     {
+        EnsureTransformsForDraw(is_rhw, out_pending_world);
+
+        if (m_ffi_shadow_valid && !m_sync_state_dirty &&
+            m_last_sync_is_rhw == is_rhw && m_last_sync_tex_count == tex_count)
+        {
+            if (m_last_sync_s0_active)
+            {
+                BindStageTexture(0);
+                if (m_last_sync_s1_active) BindStageTexture(1);
+            }
+            return;
+        }
+        m_last_sync_is_rhw = is_rhw;
+        m_last_sync_tex_count = tex_count;
+        m_sync_state_dirty = false;
+
         const bool z_enable = m_render_states[D3DRS_ZENABLE] != D3DZB_FALSE;
         const uint32_t depth_cmp = z_enable ? MapD3DCmpToShaderDepth(m_render_states[D3DRS_ZFUNC]) : 7u;
         const bool depth_write = z_enable && (m_render_states[D3DRS_ZWRITEENABLE] != 0);
@@ -2697,14 +3655,15 @@ private:
         const uint32_t s0_aop = MapD3DTexOp(m_tss[0][D3DTSS_ALPHAOP]);
         const uint32_t s1_cop = (s0_cop != 0) ? MapD3DTexOp(m_tss[1][D3DTSS_COLOROP]) : 0u;
         const uint32_t s1_aop = (s0_cop != 0 && s0_aop != 0) ? MapD3DTexOp(m_tss[1][D3DTSS_ALPHAOP]) : 0u;
+        m_last_sync_s0_active = (s0_cop != 0);
+        m_last_sync_s1_active = (s0_cop != 0 && s1_cop != 0);
 
         if (s0_cop == 0)
         {
-            // Stage 0 disabled: pass diffuse RGB + A through and disable stage 1.
-            zhr_vk_set_stage_state(0, 1u, 0u, 1u, 0u);
-            zhr_vk_set_stage_state(1, 0u, 0u, 0u, 0u);
-            zhr_vk_set_texture_stage(0, 0);
-            zhr_vk_set_texture_stage(1, 0);
+            PushStageStateCached(0, 1u, 0u, 1u, 0u);
+            PushStageStateCached(1, 0u, 0u, 0u, 0u);
+            PushTextureStageCached(0, 0);
+            PushTextureStageCached(1, 0);
         }
         else
         {
@@ -2716,7 +3675,7 @@ private:
                 m_tss[0][D3DTSS_ALPHAARG1],
                 m_tss[0][D3DTSS_ALPHAARG2],
                 m_tss[0][D3DTSS_ALPHAARG0]);
-            zhr_vk_set_stage_state(0, s0_cop, s0_cargs, s0_aop, s0_aargs);
+            PushStageStateCached(0, s0_cop, s0_cargs, s0_aop, s0_aargs);
             BindStageTexture(0);
 
             if (s1_cop != 0)
@@ -2729,22 +3688,27 @@ private:
                     m_tss[1][D3DTSS_ALPHAARG1],
                     m_tss[1][D3DTSS_ALPHAARG2],
                     m_tss[1][D3DTSS_ALPHAARG0]);
-                zhr_vk_set_stage_state(1, s1_cop, s1_cargs, s1_aop, s1_aargs);
+                PushStageStateCached(1, s1_cop, s1_cargs, s1_aop, s1_aargs);
                 BindStageTexture(1);
             }
             else
             {
-                zhr_vk_set_stage_state(1, 0u, 0u, 0u, 0u);
-                zhr_vk_set_texture_stage(1, 0);
+                PushStageStateCached(1, 0u, 0u, 0u, 0u);
+                PushTextureStageCached(1, 0);
             }
         }
 
         const DWORD tf = m_render_states[D3DRS_TEXTUREFACTOR];
-        zhr_vk_set_texture_factor(
-            static_cast<float>((tf >> 16) & 0xFFu) * (1.0f / 255.0f),
-            static_cast<float>((tf >> 8) & 0xFFu) * (1.0f / 255.0f),
-            static_cast<float>(tf & 0xFFu) * (1.0f / 255.0f),
-            static_cast<float>((tf >> 24) & 0xFFu) * (1.0f / 255.0f));
+        if (!m_ffi_shadow_valid || m_pushed_tfactor != tf)
+        {
+            const float rgba[4] = {
+                static_cast<float>((tf >> 16) & 0xFFu) * (1.0f / 255.0f),
+                static_cast<float>((tf >> 8) & 0xFFu) * (1.0f / 255.0f),
+                static_cast<float>(tf & 0xFFu) * (1.0f / 255.0f),
+                static_cast<float>((tf >> 24) & 0xFFu) * (1.0f / 255.0f)};
+            m_active_packet->EmitFloats(ZHR_CMD_SET_TEXTURE_FACTOR, rgba, 4u);
+            m_pushed_tfactor = tf;
+        }
 
         const bool texturing = (s0_cop != 0);
 
@@ -2765,50 +3729,102 @@ private:
             (static_cast<uint32_t>(cull_cw) << 28) |
             (((src_blend >> 2) & 0x3u) << 29);
 
-        zhr_vk_set_shader(shader_bits);
+        if (!m_ffi_shadow_valid || m_pushed_shader_bits != shader_bits)
+        {
+            m_active_packet->EmitU32(ZHR_CMD_SET_SHADER, shader_bits);
+            m_pushed_shader_bits = shader_bits;
+        }
 
         const bool stencil_enable = m_render_states[D3DRS_STENCILENABLE] != 0;
-        zhr_vk_set_stencil_state(
-            stencil_enable,
-            MapD3DCmpToShaderDepth(m_render_states[D3DRS_STENCILFUNC]),
-            m_render_states[D3DRS_STENCILFAIL],
-            m_render_states[D3DRS_STENCILZFAIL],
-            m_render_states[D3DRS_STENCILPASS],
-            m_render_states[D3DRS_STENCILMASK],
-            m_render_states[D3DRS_STENCILWRITEMASK],
-            m_render_states[D3DRS_STENCILREF]);
+        const uint32_t st_func = MapD3DCmpToShaderDepth(m_render_states[D3DRS_STENCILFUNC]);
+        const DWORD st_fail = m_render_states[D3DRS_STENCILFAIL];
+        const DWORD st_zfail = m_render_states[D3DRS_STENCILZFAIL];
+        const DWORD st_pass = m_render_states[D3DRS_STENCILPASS];
+        const DWORD st_mask = m_render_states[D3DRS_STENCILMASK];
+        const DWORD st_wmask = m_render_states[D3DRS_STENCILWRITEMASK];
+        const DWORD st_ref = m_render_states[D3DRS_STENCILREF];
+        if (!m_ffi_shadow_valid ||
+            m_pushed_st_enable != stencil_enable ||
+            (stencil_enable && (
+                m_pushed_st_func != st_func ||
+                m_pushed_st_fail != st_fail ||
+                m_pushed_st_zfail != st_zfail ||
+                m_pushed_st_pass != st_pass ||
+                m_pushed_st_mask != st_mask ||
+                m_pushed_st_wmask != st_wmask ||
+                m_pushed_st_ref != st_ref)))
+        {
+            const ZhrCmdStencil cmd{
+                stencil_enable ? 1u : 0u,
+                st_func,
+                static_cast<uint32_t>(st_fail),
+                static_cast<uint32_t>(st_zfail),
+                static_cast<uint32_t>(st_pass),
+                static_cast<uint32_t>(st_mask),
+                static_cast<uint32_t>(st_wmask),
+                static_cast<uint32_t>(st_ref)};
+            m_active_packet->EmitStruct(ZHR_CMD_SET_STENCIL, cmd);
+            m_pushed_st_enable = stencil_enable;
+            m_pushed_st_func = st_func;
+            m_pushed_st_fail = st_fail;
+            m_pushed_st_zfail = st_zfail;
+            m_pushed_st_pass = st_pass;
+            m_pushed_st_mask = st_mask;
+            m_pushed_st_wmask = st_wmask;
+            m_pushed_st_ref = st_ref;
+        }
 
         if (alpha_test)
         {
-            const float ref = static_cast<float>(m_render_states[D3DRS_ALPHAREF] & 0xFFu) / 255.0f;
-            zhr_vk_set_alpha_test_ref(ref > 0.0f ? ref : (1.0f / 255.0f));
+            const float ref_raw = static_cast<float>(m_render_states[D3DRS_ALPHAREF] & 0xFFu) / 255.0f;
+            const float ref = ref_raw > 0.0f ? ref_raw : (1.0f / 255.0f);
+            if (!m_pushed_alpha_ref_valid || m_pushed_alpha_ref != ref)
+            {
+                m_active_packet->EmitFloat(ZHR_CMD_SET_ALPHA_TEST, ref);
+                m_pushed_alpha_ref = ref;
+                m_pushed_alpha_ref_valid = true;
+            }
         }
 
         const bool lighting = !is_rhw && (m_render_states[D3DRS_LIGHTING] != 0);
-        zhr_vk_set_lighting_enabled(lighting);
-
-        if (fog_enable)
+        if (!m_ffi_shadow_valid || m_pushed_lighting != lighting)
         {
-            const DWORD fc = m_render_states[D3DRS_FOGCOLOR];
-            zhr_vk_set_fog(
-                true,
-                static_cast<float>((fc >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((fc >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(fc & 0xFFu) / 255.0f,
-                fstart,
-                fend);
-        }
-        else
-        {
-            zhr_vk_set_fog(false, 0.0f, 0.0f, 0.0f, 0.0f, 1000.0f);
+            m_active_packet->EmitU32(ZHR_CMD_SET_LIGHTING, lighting ? 1u : 0u);
+            m_pushed_lighting = lighting;
         }
 
-        // Push GPU vertex-shader UV generation & texture transform matrices (moves TCI_CAMERASPACEPOSITION
-        // & scrolling cloud/shroud transforms off the CPU so all terrain passes share one GPU VB/IB).
+        const DWORD fc = fog_enable ? m_render_states[D3DRS_FOGCOLOR] : 0u;
+        if (!m_pushed_fog_valid ||
+            m_pushed_fog_enable != fog_enable ||
+            (fog_enable && (m_pushed_fog_color != fc || m_pushed_fog_start != fstart || m_pushed_fog_end != fend)))
+        {
+            if (fog_enable)
+            {
+                const ZhrCmdFog cmd{
+                    1u,
+                    static_cast<float>((fc >> 16) & 0xFFu) / 255.0f,
+                    static_cast<float>((fc >> 8) & 0xFFu) / 255.0f,
+                    static_cast<float>(fc & 0xFFu) / 255.0f,
+                    fstart,
+                    fend};
+                m_active_packet->EmitStruct(ZHR_CMD_SET_FOG, cmd);
+            }
+            else
+            {
+                const ZhrCmdFog cmd{0u, 0.0f, 0.0f, 0.0f, 0.0f, 1000.0f};
+                m_active_packet->EmitStruct(ZHR_CMD_SET_FOG, cmd);
+            }
+            m_pushed_fog_valid = true;
+            m_pushed_fog_enable = fog_enable;
+            m_pushed_fog_color = fc;
+            m_pushed_fog_start = fstart;
+            m_pushed_fog_end = fend;
+        }
+
         if (is_rhw)
         {
-            zhr_vk_set_tex_gen(0u, 0u, 0u, nullptr);
-            zhr_vk_set_tex_gen(1u, 0u, 1u, nullptr);
+            PushTexGenCached(0u, 0u, 0u, nullptr);
+            PushTexGenCached(1u, 0u, 1u, nullptr);
         }
         else
         {
@@ -2816,7 +3832,7 @@ private:
             auto sync_stage_uv = [&](uint32_t stage, bool active) {
                 if (!active)
                 {
-                    zhr_vk_set_tex_gen(stage, 0u, stage, nullptr);
+                    PushTexGenCached(stage, 0u, stage, nullptr);
                     return;
                 }
                 const DWORD tci = m_tss[stage][D3DTSS_TEXCOORDINDEX];
@@ -2827,7 +3843,7 @@ private:
                 if (tci_mode == D3DTSS_TCI_CAMERASPACEPOSITION)
                 {
                     const uint32_t mode = use_xform ? 3u : 2u;
-                    zhr_vk_set_tex_gen(
+                    PushTexGenCached(
                         stage,
                         mode,
                         0u,
@@ -2837,7 +3853,7 @@ private:
                 {
                     const uint32_t src_idx = (tci_index == 1u && tex_count >= 2u) ? 1u : 0u;
                     const uint32_t mode = use_xform ? 1u : 0u;
-                    zhr_vk_set_tex_gen(
+                    PushTexGenCached(
                         stage,
                         mode,
                         src_idx,
@@ -2847,6 +3863,124 @@ private:
             sync_stage_uv(0u, true);
             sync_stage_uv(1u, stage1_active);
         }
+
+        m_ffi_shadow_valid = true;
+    }
+
+    HRESULT SubmitSparseDynamicTriangles(
+        const uint8_t* vb_base,
+        uint32_t base_vertex,
+        uint32_t stride,
+        DWORD fvf,
+        const uint16_t* raw_indices,
+        uint32_t idx_count)
+    {
+        EnsureFrameBegun();
+
+        const bool has_normal = (fvf & D3DFVF_NORMAL) != 0;
+        const bool has_psize = (fvf & D3DFVF_PSIZE) != 0;
+        const bool has_diffuse = (fvf & D3DFVF_DIFFUSE) != 0;
+        const bool has_specular = (fvf & D3DFVF_SPECULAR) != 0;
+        const uint32_t tex_count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+
+        const bool use_material_color =
+            (m_render_states[D3DRS_LIGHTING] != 0) &&
+            (!has_diffuse ||
+             m_render_states[D3DRS_COLORVERTEX] == 0 ||
+             m_render_states[D3DRS_DIFFUSEMATERIALSOURCE] == D3DMCS_MATERIAL);
+
+        // Reuse a static monotonic index ramp 0..16383 so we never rebuild indices per sparse draw!
+        static const std::vector<uint16_t> s_linear_indices = []() {
+            std::vector<uint16_t> v(16384u);
+            for (uint32_t i = 0; i < 16384u; ++i) v[i] = static_cast<uint16_t>(i);
+            return v;
+        }();
+
+        const float* pending_world = nullptr;
+        SyncDrawState(false, tex_count, &pending_world);
+        if (m_perf_enabled) ++m_perf_dynamic_draws;
+
+        constexpr float kInv255 = 1.0f / 255.0f;
+        ZhrVertexWw3d* dst_arr = m_active_packet->ReserveDrawWw3dDirect(
+            idx_count, s_linear_indices.data(), idx_count, pending_world);
+
+        // Fast path for VertexFormatXYZNDUV2 (44 bytes: 100% of SortingRendererClass particles/alpha).
+        if (has_normal && has_diffuse && !has_psize && !has_specular && !use_material_color && tex_count == 2u && stride == 44u)
+        {
+            for (uint32_t i = 0; i < idx_count; ++i)
+            {
+                const uint8_t* src = vb_base + static_cast<size_t>(base_vertex + raw_indices[i]) * 44u;
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* f = reinterpret_cast<const float*>(src);
+                dst.position[0] = f[0]; dst.position[1] = f[1]; dst.position[2] = f[2];
+                dst.normal[0]   = f[3]; dst.normal[1]   = f[4]; dst.normal[2]   = f[5];
+                const uint32_t argb = *reinterpret_cast<const uint32_t*>(src + 24);
+                dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                dst.uv0[0] = f[7]; dst.uv0[1] = f[8];
+                dst.uv1[0] = f[9]; dst.uv1[1] = f[10];
+            }
+        }
+        else
+        {
+            uint32_t off = 12u;
+            uint32_t normal_off = 0, diffuse_off = 0, uv0_off = 0, uv1_off = 0;
+            if (has_normal) { normal_off = off; off += 12u; }
+            if (has_psize) { off += 4u; }
+            if (has_diffuse) { diffuse_off = off; off += 4u; }
+            if (has_specular) { off += 4u; }
+            if (tex_count >= 1) { uv0_off = off; off += 8u; }
+            if (tex_count >= 2) { uv1_off = off; }
+
+            for (uint32_t i = 0; i < idx_count; ++i)
+            {
+                const uint8_t* src = vb_base + static_cast<size_t>(base_vertex + raw_indices[i]) * stride;
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* p = reinterpret_cast<const float*>(src);
+                dst.position[0] = p[0]; dst.position[1] = p[1]; dst.position[2] = p[2];
+                if (has_normal && normal_off + 12 <= stride)
+                {
+                    const float* n = reinterpret_cast<const float*>(src + normal_off);
+                    dst.normal[0] = n[0]; dst.normal[1] = n[1]; dst.normal[2] = n[2];
+                }
+                else
+                {
+                    dst.normal[0] = 0.0f; dst.normal[1] = 0.0f; dst.normal[2] = 1.0f;
+                }
+                if (has_diffuse && !use_material_color && diffuse_off + 4 <= stride)
+                {
+                    const uint32_t argb = *reinterpret_cast<const uint32_t*>(src + diffuse_off);
+                    dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                    dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                    dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                    dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                }
+                else if (use_material_color)
+                {
+                    dst.color[0] = m_material.Diffuse.r; dst.color[1] = m_material.Diffuse.g;
+                    dst.color[2] = m_material.Diffuse.b; dst.color[3] = m_material.Diffuse.a;
+                }
+                else
+                {
+                    dst.color[0] = 1.0f; dst.color[1] = 1.0f; dst.color[2] = 1.0f; dst.color[3] = 1.0f;
+                }
+                if (tex_count >= 1 && uv0_off + 8 <= stride)
+                {
+                    const float* uv = reinterpret_cast<const float*>(src + uv0_off);
+                    dst.uv0[0] = uv[0]; dst.uv0[1] = uv[1];
+                }
+                else { dst.uv0[0] = 0.0f; dst.uv0[1] = 0.0f; }
+                if (tex_count >= 2 && uv1_off + 8 <= stride)
+                {
+                    const float* uv = reinterpret_cast<const float*>(src + uv1_off);
+                    dst.uv1[0] = uv[0]; dst.uv1[1] = uv[1];
+                }
+                else { dst.uv1[0] = 0.0f; dst.uv1[1] = 0.0f; }
+            }
+        }
+        return D3D_OK;
     }
 
     HRESULT SubmitDraw(
@@ -2904,136 +4038,253 @@ private:
         const float vp_y = static_cast<float>(m_viewport.Y);
         const float vp_w = static_cast<float>(m_viewport.Width > 0 ? m_viewport.Width : 1);
         const float vp_h = static_cast<float>(m_viewport.Height > 0 ? m_viewport.Height : 1);
+        const float inv_vp_w2 = 2.0f / vp_w;
+        const float inv_vp_h2 = 2.0f / vp_h;
+        constexpr float kInv255 = 1.0f / 255.0f;
 
         m_scratch_verts.resize(vertex_count);
-        for (uint32_t i = 0; i < vertex_count; ++i)
+        ZhrVertexWw3d* dst_arr = m_scratch_verts.data();
+
+        // Specialized unbranched fast paths for the 3 dominant dynamic WW3D2 vertex formats.
+        if (is_rhw && !has_normal && has_diffuse && tex_count == 1 && diffuse_off == 16u && uv0_off == 20u && stride == 28u)
         {
-            const uint8_t* vptr = vb_data + static_cast<size_t>(i) * stride;
-            ZhrVertexWw3d& dst = m_scratch_verts[i];
-
-            const float* p = reinterpret_cast<const float*>(vptr);
-            if (is_rhw)
+            const uint8_t* src = vb_data;
+            for (uint32_t i = 0; i < vertex_count; ++i, src += 28)
             {
-                dst.position[0] = ((p[0] - vp_x) / vp_w) * 2.0f - 1.0f;
-                dst.position[1] = 1.0f - ((p[1] - vp_y) / vp_h) * 2.0f;
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* p = reinterpret_cast<const float*>(src);
+                dst.position[0] = (p[0] - vp_x) * inv_vp_w2 - 1.0f;
+                dst.position[1] = 1.0f - (p[1] - vp_y) * inv_vp_h2;
                 dst.position[2] = p[2];
+                dst.normal[0] = 0.0f; dst.normal[1] = 0.0f; dst.normal[2] = 1.0f;
+                const uint32_t argb = *reinterpret_cast<const uint32_t*>(src + 16);
+                dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                const float* uv = reinterpret_cast<const float*>(src + 20);
+                dst.uv0[0] = uv[0]; dst.uv0[1] = uv[1];
+                dst.uv1[0] = 0.0f; dst.uv1[1] = 0.0f;
             }
-            else
+        }
+        else if (!is_rhw && has_normal && has_diffuse && !use_material_color && tex_count == 2 &&
+                 normal_off == 12u && diffuse_off == 24u && uv0_off == 28u && uv1_off == 36u && stride == 44u)
+        {
+            // VertexFormatXYZNDUV2: WW3D2 DynamicVBAccessClass (particles, sorting renderer, skinned meshes).
+            const uint8_t* src = vb_data;
+            for (uint32_t i = 0; i < vertex_count; ++i, src += 44)
             {
-                dst.position[0] = p[0];
-                dst.position[1] = p[1];
-                dst.position[2] = p[2];
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* f = reinterpret_cast<const float*>(src);
+                dst.position[0] = f[0]; dst.position[1] = f[1]; dst.position[2] = f[2];
+                dst.normal[0]   = f[3]; dst.normal[1]   = f[4]; dst.normal[2]   = f[5];
+                const uint32_t argb = *reinterpret_cast<const uint32_t*>(src + 24);
+                dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                dst.uv0[0] = f[7]; dst.uv0[1] = f[8];
+                dst.uv1[0] = f[9]; dst.uv1[1] = f[10];
             }
+        }
+        else if (!is_rhw && has_normal && use_material_color && tex_count == 2 &&
+                 normal_off == 12u && uv0_off == 28u && uv1_off == 36u && stride == 44u)
+        {
+            // VertexFormatXYZNDUV2 with D3DMCS_MATERIAL (skinned infantry).
+            const float mr = m_material.Diffuse.r;
+            const float mg = m_material.Diffuse.g;
+            const float mb = m_material.Diffuse.b;
+            const float ma = m_material.Diffuse.a;
+            const uint8_t* src = vb_data;
+            for (uint32_t i = 0; i < vertex_count; ++i, src += 44)
+            {
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* f = reinterpret_cast<const float*>(src);
+                dst.position[0] = f[0]; dst.position[1] = f[1]; dst.position[2] = f[2];
+                dst.normal[0]   = f[3]; dst.normal[1]   = f[4]; dst.normal[2]   = f[5];
+                dst.color[0] = mr; dst.color[1] = mg; dst.color[2] = mb; dst.color[3] = ma;
+                dst.uv0[0] = f[7]; dst.uv0[1] = f[8];
+                dst.uv1[0] = f[9]; dst.uv1[1] = f[10];
+            }
+        }
+        else if (!is_rhw && !has_normal && has_diffuse && !use_material_color && tex_count == 1 &&
+                 diffuse_off == 12u && uv0_off == 16u && stride == 24u)
+        {
+            // DX8_FVF_XYZDUV1 (projected shadow decals, tank tracks, terrain overlays).
+            const uint8_t* src = vb_data;
+            for (uint32_t i = 0; i < vertex_count; ++i, src += 24)
+            {
+                ZhrVertexWw3d& dst = dst_arr[i];
+                const float* f = reinterpret_cast<const float*>(src);
+                dst.position[0] = f[0]; dst.position[1] = f[1]; dst.position[2] = f[2];
+                dst.normal[0] = 0.0f; dst.normal[1] = 0.0f; dst.normal[2] = 1.0f;
+                const uint32_t argb = *reinterpret_cast<const uint32_t*>(src + 12);
+                dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                dst.uv0[0] = f[4]; dst.uv0[1] = f[5];
+                dst.uv1[0] = 0.0f; dst.uv1[1] = 0.0f;
+            }
+        }
+        else
+        {
+            for (uint32_t i = 0; i < vertex_count; ++i)
+            {
+                const uint8_t* vptr = vb_data + static_cast<size_t>(i) * stride;
+                ZhrVertexWw3d& dst = dst_arr[i];
 
-            if (has_normal && normal_off + 12 <= stride)
-            {
-                const float* n = reinterpret_cast<const float*>(vptr + normal_off);
-                dst.normal[0] = n[0];
-                dst.normal[1] = n[1];
-                dst.normal[2] = n[2];
-            }
-            else
-            {
-                dst.normal[0] = 0.0f;
-                dst.normal[1] = 0.0f;
-                dst.normal[2] = 1.0f;
-            }
+                const float* p = reinterpret_cast<const float*>(vptr);
+                if (is_rhw)
+                {
+                    dst.position[0] = (p[0] - vp_x) * inv_vp_w2 - 1.0f;
+                    dst.position[1] = 1.0f - (p[1] - vp_y) * inv_vp_h2;
+                    dst.position[2] = p[2];
+                }
+                else
+                {
+                    dst.position[0] = p[0];
+                    dst.position[1] = p[1];
+                    dst.position[2] = p[2];
+                }
 
-            if (has_diffuse && !use_material_color && diffuse_off + 4 <= stride)
-            {
-                const uint32_t argb = *reinterpret_cast<const uint32_t*>(vptr + diffuse_off);
-                dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * (1.0f / 255.0f);
-                dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * (1.0f / 255.0f);
-                dst.color[2] = static_cast<float>(argb & 0xFFu) * (1.0f / 255.0f);
-                dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * (1.0f / 255.0f);
-            }
-            else if (use_material_color)
-            {
-                dst.color[0] = m_material.Diffuse.r;
-                dst.color[1] = m_material.Diffuse.g;
-                dst.color[2] = m_material.Diffuse.b;
-                dst.color[3] = m_material.Diffuse.a;
-            }
-            else
-            {
-                dst.color[0] = 1.0f;
-                dst.color[1] = 1.0f;
-                dst.color[2] = 1.0f;
-                dst.color[3] = 1.0f;
-            }
+                if (has_normal && normal_off + 12 <= stride)
+                {
+                    const float* n = reinterpret_cast<const float*>(vptr + normal_off);
+                    dst.normal[0] = n[0];
+                    dst.normal[1] = n[1];
+                    dst.normal[2] = n[2];
+                }
+                else
+                {
+                    dst.normal[0] = 0.0f;
+                    dst.normal[1] = 0.0f;
+                    dst.normal[2] = 1.0f;
+                }
 
-            if (tex_count >= 1 && uv0_off + 8 <= stride)
-            {
-                const float* uv = reinterpret_cast<const float*>(vptr + uv0_off);
-                dst.uv0[0] = uv[0];
-                dst.uv0[1] = uv[1];
-            }
-            else
-            {
-                dst.uv0[0] = 0.0f;
-                dst.uv0[1] = 0.0f;
-            }
-            if (tex_count >= 2 && uv1_off + 8 <= stride)
-            {
-                const float* uv = reinterpret_cast<const float*>(vptr + uv1_off);
-                dst.uv1[0] = uv[0];
-                dst.uv1[1] = uv[1];
-            }
-            else
-            {
-                dst.uv1[0] = 0.0f;
-                dst.uv1[1] = 0.0f;
+                if (has_diffuse && !use_material_color && diffuse_off + 4 <= stride)
+                {
+                    const uint32_t argb = *reinterpret_cast<const uint32_t*>(vptr + diffuse_off);
+                    dst.color[0] = static_cast<float>((argb >> 16) & 0xFFu) * kInv255;
+                    dst.color[1] = static_cast<float>((argb >> 8) & 0xFFu) * kInv255;
+                    dst.color[2] = static_cast<float>(argb & 0xFFu) * kInv255;
+                    dst.color[3] = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;
+                }
+                else if (use_material_color)
+                {
+                    dst.color[0] = m_material.Diffuse.r;
+                    dst.color[1] = m_material.Diffuse.g;
+                    dst.color[2] = m_material.Diffuse.b;
+                    dst.color[3] = m_material.Diffuse.a;
+                }
+                else
+                {
+                    dst.color[0] = 1.0f;
+                    dst.color[1] = 1.0f;
+                    dst.color[2] = 1.0f;
+                    dst.color[3] = 1.0f;
+                }
+
+                if (tex_count >= 1 && uv0_off + 8 <= stride)
+                {
+                    const float* uv = reinterpret_cast<const float*>(vptr + uv0_off);
+                    dst.uv0[0] = uv[0];
+                    dst.uv0[1] = uv[1];
+                }
+                else
+                {
+                    dst.uv0[0] = 0.0f;
+                    dst.uv0[1] = 0.0f;
+                }
+                if (tex_count >= 2 && uv1_off + 8 <= stride)
+                {
+                    const float* uv = reinterpret_cast<const float*>(vptr + uv1_off);
+                    dst.uv1[0] = uv[0];
+                    dst.uv1[1] = uv[1];
+                }
+                else
+                {
+                    dst.uv1[0] = 0.0f;
+                    dst.uv1[1] = 0.0f;
+                }
             }
         }
 
         // Build triangle list indices.
-        m_scratch_indices.clear();
-        m_scratch_indices.reserve(static_cast<size_t>(prim_count) * 3);
-
-        auto get_idx = [&](uint32_t k) -> uint16_t {
-            if (raw_indices != nullptr)
-            {
-                return static_cast<uint16_t>(raw_indices[k] - index_rebase);
-            }
-            return static_cast<uint16_t>(k);
-        };
-
         if (prim_type == D3DPT_TRIANGLELIST)
         {
-            for (uint32_t i = 0; i < prim_count * 3; ++i)
+            const uint32_t icount = prim_count * 3u;
+            m_scratch_indices.resize(icount);
+            uint16_t* dst_idx = m_scratch_indices.data();
+            if (raw_indices != nullptr)
             {
-                m_scratch_indices.push_back(get_idx(i));
+                if (index_rebase == 0u)
+                {
+                    std::memcpy(dst_idx, raw_indices, static_cast<size_t>(icount) * sizeof(uint16_t));
+                }
+                else
+                {
+                    const uint16_t rebase16 = static_cast<uint16_t>(index_rebase);
+                    for (uint32_t i = 0; i < icount; ++i)
+                    {
+                        dst_idx[i] = static_cast<uint16_t>(raw_indices[i] - rebase16);
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < icount; ++i)
+                {
+                    dst_idx[i] = static_cast<uint16_t>(i);
+                }
             }
         }
         else if (prim_type == D3DPT_TRIANGLESTRIP)
         {
+            const uint32_t icount = prim_count * 3u;
+            m_scratch_indices.resize(icount);
+            uint16_t* dst_idx = m_scratch_indices.data();
+            auto get_idx = [&](uint32_t k) -> uint16_t {
+                return (raw_indices != nullptr)
+                    ? static_cast<uint16_t>(raw_indices[k] - index_rebase)
+                    : static_cast<uint16_t>(k);
+            };
             for (uint32_t i = 0; i < prim_count; ++i)
             {
                 const uint16_t i0 = get_idx(i);
                 const uint16_t i1 = get_idx(i + 1);
                 const uint16_t i2 = get_idx(i + 2);
+                const uint32_t base = i * 3u;
+                dst_idx[base] = i0;
                 if ((i & 1u) == 0)
                 {
-                    m_scratch_indices.push_back(i0);
-                    m_scratch_indices.push_back(i1);
-                    m_scratch_indices.push_back(i2);
+                    dst_idx[base + 1] = i1;
+                    dst_idx[base + 2] = i2;
                 }
                 else
                 {
-                    m_scratch_indices.push_back(i0);
-                    m_scratch_indices.push_back(i2);
-                    m_scratch_indices.push_back(i1);
+                    dst_idx[base + 1] = i2;
+                    dst_idx[base + 2] = i1;
                 }
             }
         }
         else if (prim_type == D3DPT_TRIANGLEFAN)
         {
+            const uint32_t icount = prim_count * 3u;
+            m_scratch_indices.resize(icount);
+            uint16_t* dst_idx = m_scratch_indices.data();
+            auto get_idx = [&](uint32_t k) -> uint16_t {
+                return (raw_indices != nullptr)
+                    ? static_cast<uint16_t>(raw_indices[k] - index_rebase)
+                    : static_cast<uint16_t>(k);
+            };
             const uint16_t root = get_idx(0);
             for (uint32_t i = 0; i < prim_count; ++i)
             {
-                m_scratch_indices.push_back(root);
-                m_scratch_indices.push_back(get_idx(i + 1));
-                m_scratch_indices.push_back(get_idx(i + 2));
+                const uint32_t base = i * 3u;
+                dst_idx[base] = root;
+                dst_idx[base + 1] = get_idx(i + 1);
+                dst_idx[base + 2] = get_idx(i + 2);
             }
         }
         else
@@ -3041,9 +4292,10 @@ private:
             return D3D_OK;
         }
 
-        SyncDrawState(is_rhw, tex_count);
+        const float* pending_world = nullptr;
+        SyncDrawState(is_rhw, tex_count, &pending_world);
 
-        const uint32_t gfx_packed = zhr_vk_get_graphics_mode();
+        const uint32_t gfx_packed = m_cached_gfx_mode;
         const bool remaster_active = (gfx_packed & 0x3u) != 0u;
         // Optional startup override via ZHR_MESH_SMOOTHING=0|1 (still allows runtime F7 / A/B toggles).
         static const bool s_mesh_env_init = []() -> bool {
@@ -3105,6 +4357,7 @@ private:
         // genuine 3D circular loops/arcs; include multi-pass overlays (e.g. LAKEDUSK.tga reflections
         // and night emissive windows) so Pass 0 and Pass 1 share identical rounded geometry with 0 Z-fighting.
         const bool can_smooth_mesh =
+            static_key != nullptr &&
             effective_cloth_hint == 0u &&
             !terrain_pass_active &&
             !is_dynamic_vb &&
@@ -3146,7 +4399,7 @@ private:
             else if (can_smooth_terrain)
             {
                 const auto t0 = m_perf_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                const bool ok = ApplySmartTerrainTessellation();
+                const bool ok = ApplySmartTerrainTessellation(static_key);
                 if (m_perf_enabled)
                 {
                     m_perf_tess_ns += static_cast<uint64_t>(
@@ -3183,7 +4436,7 @@ private:
                 ++m_perf_static_misses;
             }
 
-            if (m_static_gpu_cache.size() >= 2048u)
+            if (m_static_gpu_cache.size() >= 4096u)
             {
                 EvictStaticGpuCacheLru(256u);
             }
@@ -3191,12 +4444,50 @@ private:
             const bool push_auto_cloth = (effective_cloth_hint != 0u && explicit_cloth_hint == 0u);
             if (push_auto_cloth)
             {
-                zhr_vk_set_material_hint(effective_cloth_hint);
+                m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, effective_cloth_hint);
             }
             const uint32_t gpu_vb = zhr_vk_create_vertex_buffer(upload_verts, upload_vcount);
             const uint32_t gpu_ib = zhr_vk_create_index_buffer(upload_indices, upload_icount);
             if (gpu_vb != 0u && gpu_ib != 0u)
             {
+                // Replace any superseded generation for this exact draw slot in-place so dynamic-light
+                // terrain mutations never bloat the static cache.
+                // Note: for static terrain tiles (vb_id == 0x7E44A10000000000ULL), vb_gen holds the
+                // tile's spatial world_bounds identity while ib_gen holds the vertex-color hash.
+                const bool is_terrain_key = (static_key->vb_id == 0x7E44A10000000000ULL);
+                StaticDrawKey slot_key = *static_key;
+                if (!is_terrain_key)
+                {
+                    slot_key.vb_gen = 0u;
+                }
+                slot_key.ib_gen = 0u;
+                auto prev_it = m_static_latest_gen.find(slot_key);
+                const bool is_superseded =
+                    prev_it != m_static_latest_gen.end() &&
+                    (is_terrain_key
+                        ? (prev_it->second.ib_gen != static_key->ib_gen)
+                        : (prev_it->second.vb_gen < static_key->vb_gen || prev_it->second.ib_gen < static_key->ib_gen));
+                if (is_superseded)
+                {
+                    auto old_cache_it = m_static_gpu_cache.find(prev_it->second);
+                    if (old_cache_it != m_static_gpu_cache.end())
+                    {
+                        const size_t old_fast_slot = StaticDrawKeyHash{}(prev_it->second) & (kStaticFastCacheSize - 1u);
+                        if (m_static_fast_cache[old_fast_slot].mesh == &old_cache_it->second)
+                        {
+                            m_static_fast_cache[old_fast_slot].mesh = nullptr;
+                        }
+                        if (old_cache_it->second.gpu_vb != 0u) DeferDestroyBuffer(old_cache_it->second.gpu_vb);
+                        if (old_cache_it->second.gpu_ib != 0u) DeferDestroyBuffer(old_cache_it->second.gpu_ib);
+                        m_static_gpu_cache.erase(old_cache_it);
+                    }
+                    prev_it->second = *static_key;
+                }
+                else if (prev_it == m_static_latest_gen.end())
+                {
+                    m_static_latest_gen.emplace(slot_key, *static_key);
+                }
+
                 CachedGpuMesh cached{};
                 cached.gpu_vb = gpu_vb;
                 cached.gpu_ib = gpu_ib;
@@ -3204,20 +4495,22 @@ private:
                 cached.cloth_hint = effective_cloth_hint;
                 cached.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
                 m_static_gpu_cache.emplace(*static_key, cached);
-                zhr_vk_draw_indexed(gpu_vb, gpu_ib, cached.index_count, 0u, 0);
+                m_active_packet->EmitDrawIndexed(gpu_vb, gpu_ib, cached.index_count, 0u, 0, pending_world);
                 if (push_auto_cloth)
                 {
-                    zhr_vk_set_material_hint(0u);
+                    m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, m_desired_material_hint);
+                    m_pushed_material_hint = m_desired_material_hint;
                 }
                 return D3D_OK;
             }
-            if (gpu_vb != 0u) zhr_vk_destroy_buffer(gpu_vb);
-            if (gpu_ib != 0u) zhr_vk_destroy_buffer(gpu_ib);
+            if (gpu_vb != 0u) DeferDestroyBuffer(gpu_vb);
+            if (gpu_ib != 0u) DeferDestroyBuffer(gpu_ib);
 
-            zhr_vk_draw_dynamic(upload_verts, upload_vcount, upload_indices, upload_icount);
+            m_active_packet->EmitDrawWw3d(upload_verts, static_cast<uint32_t>(upload_vcount), upload_indices, static_cast<uint32_t>(upload_icount), pending_world);
             if (push_auto_cloth)
             {
-                zhr_vk_set_material_hint(0u);
+                m_active_packet->EmitU32(ZHR_CMD_SET_MATERIAL_HINT, m_desired_material_hint);
+                m_pushed_material_hint = m_desired_material_hint;
             }
             return D3D_OK;
         }
@@ -3230,11 +4523,12 @@ private:
         // Dynamic/skinned cloth draws (e.g., skinned FLAG*/BANNER* meshes): subdivide + pin weights in-place.
         if (effective_cloth_hint != 0u && ApplyClothSubdivision(effective_cloth_hint))
         {
-            zhr_vk_draw_dynamic(
+            m_active_packet->EmitDrawWw3d(
                 m_subdiv_verts.data(),
-                m_subdiv_verts.size(),
+                static_cast<uint32_t>(m_subdiv_verts.size()),
                 m_subdiv_indices.data(),
-                m_subdiv_indices.size());
+                static_cast<uint32_t>(m_subdiv_indices.size()),
+                pending_world);
             return D3D_OK;
         }
 
@@ -3247,11 +4541,25 @@ private:
             if (cache_it != m_tess_cache.end())
             {
                 cache_it->second.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
-                zhr_vk_draw_dynamic(
-                    cache_it->second.verts.data(),
-                    cache_it->second.verts.size(),
-                    cache_it->second.indices.data(),
-                    cache_it->second.indices.size());
+                if (cache_it->second.gpu_vb != 0u && cache_it->second.gpu_ib != 0u)
+                {
+                    m_active_packet->EmitDrawIndexed(
+                        cache_it->second.gpu_vb,
+                        cache_it->second.gpu_ib,
+                        cache_it->second.index_count,
+                        0u,
+                        0,
+                        pending_world);
+                }
+                else
+                {
+                    m_active_packet->EmitDrawWw3d(
+                        cache_it->second.verts.data(),
+                        static_cast<uint32_t>(cache_it->second.verts.size()),
+                        cache_it->second.indices.data(),
+                        static_cast<uint32_t>(cache_it->second.indices.size()),
+                        pending_world);
+                }
                 return D3D_OK;
             }
 
@@ -3269,15 +4577,35 @@ private:
                     EvictDynamicTessCacheLru(64u);
                 }
                 CachedTessMesh entry;
+                entry.gpu_vb = zhr_vk_create_vertex_buffer(m_subdiv_verts.data(), m_subdiv_verts.size());
+                entry.gpu_ib = zhr_vk_create_index_buffer(m_subdiv_indices.data(), m_subdiv_indices.size());
+                entry.index_count = static_cast<uint32_t>(m_subdiv_indices.size());
+                entry.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
+                if (entry.gpu_vb != 0u && entry.gpu_ib != 0u)
+                {
+                    auto inserted = m_tess_cache.emplace(cache_key, std::move(entry));
+                    m_active_packet->EmitDrawIndexed(
+                        inserted.first->second.gpu_vb,
+                        inserted.first->second.gpu_ib,
+                        inserted.first->second.index_count,
+                        0u,
+                        0,
+                        pending_world);
+                    return D3D_OK;
+                }
+                if (entry.gpu_vb != 0u) DeferDestroyBuffer(entry.gpu_vb);
+                if (entry.gpu_ib != 0u) DeferDestroyBuffer(entry.gpu_ib);
+                entry.gpu_vb = 0u;
+                entry.gpu_ib = 0u;
                 entry.verts = m_subdiv_verts;
                 entry.indices = m_subdiv_indices;
-                entry.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
                 auto inserted = m_tess_cache.emplace(cache_key, std::move(entry));
-                zhr_vk_draw_dynamic(
+                m_active_packet->EmitDrawWw3d(
                     inserted.first->second.verts.data(),
-                    inserted.first->second.verts.size(),
+                    static_cast<uint32_t>(inserted.first->second.verts.size()),
                     inserted.first->second.indices.data(),
-                    inserted.first->second.indices.size());
+                    static_cast<uint32_t>(inserted.first->second.indices.size()),
+                    pending_world);
                 return D3D_OK;
             }
         }
@@ -3289,11 +4617,25 @@ private:
             if (cache_it != m_tess_cache.end())
             {
                 cache_it->second.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
-                zhr_vk_draw_dynamic(
-                    cache_it->second.verts.data(),
-                    cache_it->second.verts.size(),
-                    cache_it->second.indices.data(),
-                    cache_it->second.indices.size());
+                if (cache_it->second.gpu_vb != 0u && cache_it->second.gpu_ib != 0u)
+                {
+                    m_active_packet->EmitDrawIndexed(
+                        cache_it->second.gpu_vb,
+                        cache_it->second.gpu_ib,
+                        cache_it->second.index_count,
+                        0u,
+                        0,
+                        pending_world);
+                }
+                else
+                {
+                    m_active_packet->EmitDrawWw3d(
+                        cache_it->second.verts.data(),
+                        static_cast<uint32_t>(cache_it->second.verts.size()),
+                        cache_it->second.indices.data(),
+                        static_cast<uint32_t>(cache_it->second.indices.size()),
+                        pending_world);
+                }
                 return D3D_OK;
             }
 
@@ -3311,41 +4653,46 @@ private:
                     EvictDynamicTessCacheLru(64u);
                 }
                 CachedTessMesh entry;
+                entry.gpu_vb = zhr_vk_create_vertex_buffer(m_subdiv_verts.data(), m_subdiv_verts.size());
+                entry.gpu_ib = zhr_vk_create_index_buffer(m_subdiv_indices.data(), m_subdiv_indices.size());
+                entry.index_count = static_cast<uint32_t>(m_subdiv_indices.size());
+                entry.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
+                if (entry.gpu_vb != 0u && entry.gpu_ib != 0u)
+                {
+                    auto inserted = m_tess_cache.emplace(cache_key, std::move(entry));
+                    m_active_packet->EmitDrawIndexed(
+                        inserted.first->second.gpu_vb,
+                        inserted.first->second.gpu_ib,
+                        inserted.first->second.index_count,
+                        0u,
+                        0,
+                        pending_world);
+                    return D3D_OK;
+                }
+                if (entry.gpu_vb != 0u) DeferDestroyBuffer(entry.gpu_vb);
+                if (entry.gpu_ib != 0u) DeferDestroyBuffer(entry.gpu_ib);
+                entry.gpu_vb = 0u;
+                entry.gpu_ib = 0u;
                 entry.verts = m_subdiv_verts;
                 entry.indices = m_subdiv_indices;
-                entry.last_used_frame = g_zhr_frame_counter.load(std::memory_order_relaxed);
                 auto inserted = m_tess_cache.emplace(cache_key, std::move(entry));
-                zhr_vk_draw_dynamic(
+                m_active_packet->EmitDrawWw3d(
                     inserted.first->second.verts.data(),
-                    inserted.first->second.verts.size(),
+                    static_cast<uint32_t>(inserted.first->second.verts.size()),
                     inserted.first->second.indices.data(),
-                    inserted.first->second.indices.size());
+                    static_cast<uint32_t>(inserted.first->second.indices.size()),
+                    pending_world);
                 return D3D_OK;
             }
         }
 
         {
-            if (is_rhw)
-            {
-                D3DMATRIX ident{};
-                MakeIdentityMatrix(ident);
-                zhr_vk_set_transform(0, &ident.m[0][0]);
-                zhr_vk_set_transform(1, &ident.m[0][0]);
-                zhr_vk_set_transform(2, &ident.m[0][0]);
-            }
-
-            zhr_vk_draw_dynamic(
+            m_active_packet->EmitDrawWw3d(
                 m_scratch_verts.data(),
-                m_scratch_verts.size(),
+                static_cast<uint32_t>(m_scratch_verts.size()),
                 m_scratch_indices.data(),
-                m_scratch_indices.size());
-
-            if (is_rhw)
-            {
-                zhr_vk_set_transform(0, &m_world.m[0][0]);
-                zhr_vk_set_transform(1, &m_view.m[0][0]);
-                zhr_vk_set_transform(2, &m_proj.m[0][0]);
-            }
+                static_cast<uint32_t>(m_scratch_indices.size()),
+                pending_world);
         }
 
         return D3D_OK;
@@ -3553,7 +4900,7 @@ private:
         return true;
     }
 
-    bool ApplySmartTerrainTessellation()
+    bool ApplySmartTerrainTessellation(const StaticDrawKey* static_key = nullptr)
     {
         const ZhrTerrainHeightmapState hm = g_zhr_terrain_hm;
         if (hm.data == nullptr || hm.width < 4 || hm.height < 4)
@@ -3567,8 +4914,72 @@ private:
             return false;
         }
 
+        // Fast-recolor template cache for static terrain tiles whose vertex colors change
+        // from dynamic lights (updateVBForLight) or shroud passes while positions/UVs stay identical.
+        StaticDrawKey tmpl_key{};
+        uint64_t pos_sig = 0u;
+        bool use_tmpl_cache = (static_key != nullptr);
+        if (use_tmpl_cache)
+        {
+            tmpl_key = *static_key;
+            if (tmpl_key.vb_id != 0x7E44A10000000000ULL)
+            {
+                tmpl_key.vb_gen = 0u;
+            }
+            tmpl_key.ib_gen = 0u;
+            tmpl_key.mat_rgba = 0u;
+            tmpl_key.extra_key = hm.generation;
+            uint64_t h = 14695981039346656037ULL;
+            auto mix_u32 = [&](uint32_t v) { h = (h ^ v) * 1099511628211ULL; };
+            auto mix_f = [&](float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); mix_u32(u); };
+            mix_u32(static_cast<uint32_t>(in_verts));
+            mix_u32(static_cast<uint32_t>(in_tris));
+            const size_t sample_idxs[5] = {
+                0u, in_verts / 4u, in_verts / 2u, (in_verts * 3u) / 4u, in_verts - 1u
+            };
+            for (size_t si : sample_idxs)
+            {
+                const ZhrVertexWw3d& sv = m_scratch_verts[si];
+                mix_f(sv.position[0]); mix_f(sv.position[1]); mix_f(sv.position[2]);
+                mix_f(sv.uv0[0]); mix_f(sv.uv0[1]);
+            }
+            pos_sig = h;
+            auto tit = m_terrain_tess_templates.find(tmpl_key);
+            if (tit != m_terrain_tess_templates.end() &&
+                tit->second.pos_sig == pos_sig &&
+                tit->second.in_verts == in_verts &&
+                tit->second.in_tris == in_tris)
+            {
+                const TerrainTessTemplate& tmpl = tit->second;
+                m_subdiv_verts = tmpl.verts;
+                m_subdiv_indices = tmpl.indices;
+                for (size_t i = 0; i < in_verts; ++i)
+                {
+                    std::memcpy(m_subdiv_verts[i].color, m_scratch_verts[i].color, 16);
+                }
+                const size_t pcnt = tmpl.parents.size();
+                for (size_t k = 0; k < pcnt; ++k)
+                {
+                    const auto& pr = tmpl.parents[k];
+                    const float* ca = m_subdiv_verts[pr.first].color;
+                    const float* cb = m_subdiv_verts[pr.second].color;
+                    float* cd = m_subdiv_verts[in_verts + k].color;
+                    cd[0] = 0.5f * (ca[0] + cb[0]);
+                    cd[1] = 0.5f * (ca[1] + cb[1]);
+                    cd[2] = 0.5f * (ca[2] + cb[2]);
+                    cd[3] = 0.5f * (ca[3] + cb[3]);
+                }
+                return true;
+            }
+        }
+
         m_subdiv_verts = m_scratch_verts;
         m_subdiv_indices = m_scratch_indices;
+        std::vector<std::pair<uint16_t, uint16_t>> created_parents;
+        if (use_tmpl_cache)
+        {
+            created_parents.reserve(in_verts);
+        }
 
         // Per-vertex elevation bias above linear terrain (0.0 for base/blend/shroud, ~+0.15 for roads).
         // Also track whether any vertex has non-flat curvature/slope so 100% flat buildable plains
@@ -3684,6 +5095,10 @@ private:
 
                 const int32_t new_idx = static_cast<int32_t>(m_subdiv_verts.size());
                 m_subdiv_verts.push_back(mid);
+                if (use_tmpl_cache)
+                {
+                    created_parents.emplace_back(ia, ib);
+                }
                 v_bias.push_back(mid_bias);
                 m_terrain_edge_state.emplace(key, new_idx);
                 return new_idx;
@@ -3745,6 +5160,22 @@ private:
         run_red_green_pass(16.0f, 0.065f, 0.008f, 2.6f);
         // Pass 2: 5u -> 2.5u strictly on sharp cliff lips, ridges, craters, and steep embankments.
         run_red_green_pass(9.0f, 0.13f, 0.022f, 6.5f);
+
+        if (use_tmpl_cache)
+        {
+            if (m_terrain_tess_templates.size() >= 512u)
+            {
+                m_terrain_tess_templates.clear();
+            }
+            TerrainTessTemplate tmpl{};
+            tmpl.pos_sig = pos_sig;
+            tmpl.in_verts = in_verts;
+            tmpl.in_tris = in_tris;
+            tmpl.verts = m_subdiv_verts;
+            tmpl.indices = m_subdiv_indices;
+            tmpl.parents = std::move(created_parents);
+            m_terrain_tess_templates[tmpl_key] = std::move(tmpl);
+        }
 
         return true;
     }
@@ -4821,7 +6252,7 @@ private:
         const bool f11_down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 
         bool changed = false;
-        const uint32_t packed = zhr_vk_get_graphics_mode();
+        const uint32_t packed = g_zhr_cached_gfx_mode.load(std::memory_order_relaxed);
         uint32_t mode = packed & 0x3u;
         bool pbr = ((packed >> 2) & 0x1u) != 0;
         bool post_fx = ((packed >> 3) & 0x1u) != 0;
@@ -4837,7 +6268,6 @@ private:
         {
             remaster_tex = !remaster_tex;
             if (remaster_tex && mode == 0u) mode = 1u;
-            zhr_vk_set_remaster_textures(remaster_tex);
             changed = true;
         }
         if (f9_down && !m_f9_was_down)
@@ -4887,8 +6317,7 @@ private:
 
         if (changed)
         {
-            zhr_vk_set_graphics_mode(mode, pbr, post_fx);
-            zhr_vk_set_remaster_textures(remaster_tex);
+            SetGraphicsModeSynced(mode, pbr, post_fx, remaster_tex);
             g_zhr_title_banner_dirty.store(false, std::memory_order_relaxed);
             UpdateGraphicsTitleBanner(mode, pbr, post_fx, remaster_tex);
         }
@@ -4969,20 +6398,37 @@ private:
     IDirect3DSurface8* m_current_rt{nullptr};
     IDirect3DSurface8* m_current_depth{nullptr};
 
+    void ClearStaticFastCache()
+    {
+        for (auto& s : m_static_fast_cache)
+        {
+            s.mesh = nullptr;
+        }
+    }
+
     void ClearStaticGpuCache()
     {
+        ClearStaticFastCache();
         for (const auto& kv : m_static_gpu_cache)
         {
             if (kv.second.gpu_vb != 0u) zhr_vk_destroy_buffer(kv.second.gpu_vb);
             if (kv.second.gpu_ib != 0u) zhr_vk_destroy_buffer(kv.second.gpu_ib);
         }
         m_static_gpu_cache.clear();
+        m_static_latest_gen.clear();
+        m_terrain_tess_templates.clear();
+        for (const auto& kv : m_tess_cache)
+        {
+            if (kv.second.gpu_vb != 0u) zhr_vk_destroy_buffer(kv.second.gpu_vb);
+            if (kv.second.gpu_ib != 0u) zhr_vk_destroy_buffer(kv.second.gpu_ib);
+        }
         m_tess_cache.clear();
     }
 
     void EvictStaticGpuCacheLru(size_t count)
     {
         if (m_static_gpu_cache.empty()) return;
+        ClearStaticFastCache();
         std::vector<std::pair<uint64_t, StaticDrawKey>> order;
         order.reserve(m_static_gpu_cache.size());
         for (const auto& kv : m_static_gpu_cache)
@@ -5000,8 +6446,19 @@ private:
             auto it = m_static_gpu_cache.find(order[i].second);
             if (it != m_static_gpu_cache.end())
             {
-                if (it->second.gpu_vb != 0u) zhr_vk_destroy_buffer(it->second.gpu_vb);
-                if (it->second.gpu_ib != 0u) zhr_vk_destroy_buffer(it->second.gpu_ib);
+                StaticDrawKey sk = it->first;
+                if (sk.vb_id != 0x7E44A10000000000ULL)
+                {
+                    sk.vb_gen = 0u;
+                }
+                sk.ib_gen = 0u;
+                auto lit = m_static_latest_gen.find(sk);
+                if (lit != m_static_latest_gen.end() && lit->second == it->first)
+                {
+                    m_static_latest_gen.erase(lit);
+                }
+                if (it->second.gpu_vb != 0u) DeferDestroyBuffer(it->second.gpu_vb);
+                if (it->second.gpu_ib != 0u) DeferDestroyBuffer(it->second.gpu_ib);
                 m_static_gpu_cache.erase(it);
             }
         }
@@ -5024,7 +6481,13 @@ private:
             [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < n; ++i)
         {
-            m_tess_cache.erase(order[i].second);
+            auto it = m_tess_cache.find(order[i].second);
+            if (it != m_tess_cache.end())
+            {
+                if (it->second.gpu_vb != 0u) DeferDestroyBuffer(it->second.gpu_vb);
+                if (it->second.gpu_ib != 0u) DeferDestroyBuffer(it->second.gpu_ib);
+                m_tess_cache.erase(it);
+            }
         }
     }
 
@@ -5092,10 +6555,21 @@ private:
 
     struct CachedTessMesh
     {
+        uint32_t gpu_vb{0};
+        uint32_t gpu_ib{0};
+        uint32_t index_count{0};
         std::vector<ZhrVertexWw3d> verts;
         std::vector<uint16_t> indices;
         uint64_t last_used_frame{0};
     };
+
+    static constexpr size_t kStaticFastCacheSize = 2048u;
+    struct StaticFastSlot
+    {
+        StaticDrawKey key{};
+        CachedGpuMesh* mesh{nullptr};
+    };
+    StaticFastSlot m_static_fast_cache[kStaticFastCacheSize]{};
 
     // Fast 128-bit content hash over object-space vertices & indices (~1.5us per draw) for dynamic terrain overlays.
     TessCacheKey ComputeTessCacheKey(ZhrVkTexture8* diffuse_tex, bool is_terrain = false) const
@@ -5143,8 +6617,83 @@ private:
     std::vector<uint16_t> m_subdiv_indices;
     std::unordered_map<uint32_t, uint16_t> m_edge_midpoints;
     std::unordered_map<uint32_t, int32_t> m_terrain_edge_state;
+    struct TerrainTessTemplate
+    {
+        uint64_t pos_sig{0};
+        size_t in_verts{0};
+        size_t in_tris{0};
+        std::vector<ZhrVertexWw3d> verts;
+        std::vector<uint16_t> indices;
+        std::vector<std::pair<uint16_t, uint16_t>> parents;
+    };
     std::unordered_map<StaticDrawKey, CachedGpuMesh, StaticDrawKeyHash> m_static_gpu_cache;
+    std::unordered_map<StaticDrawKey, StaticDrawKey, StaticDrawKeyHash> m_static_latest_gen;
+    std::unordered_map<StaticDrawKey, TerrainTessTemplate, StaticDrawKeyHash> m_terrain_tess_templates;
     std::unordered_map<TessCacheKey, CachedTessMesh, TessCacheKeyHash> m_tess_cache;
+
+    ZhrVkRenderThread m_render_thread;
+    ZhrFramePacket* m_active_packet{nullptr};
+    std::vector<uint32_t> m_pending_destroy_buffers;
+    std::vector<uint32_t> m_pending_destroy_textures;
+    std::vector<ZhrFramePacket::WindImpulse> m_pending_wind_impulses;
+    bool m_pending_capture{false};
+    std::string m_pending_capture_png;
+    std::string m_pending_capture_stats;
+    bool m_pending_shader_time{false};
+    float m_pending_shader_time_val{0.0f};
+    bool m_pending_ambient{false};
+    bool m_pending_light[4]{false, false, false, false};
+    uint32_t m_desired_material_hint{0};
+    uint32_t m_pushed_material_hint{0xFFFFFFFFu};
+
+    bool m_frame_active{false};
+    uint32_t m_cached_gfx_mode{0};
+    bool m_ffi_shadow_valid{false};
+    bool m_sync_state_dirty{true};
+    bool m_last_sync_is_rhw{false};
+    bool m_last_sync_s0_active{false};
+    bool m_last_sync_s1_active{false};
+    uint32_t m_last_sync_tex_count{0xFFFFFFFFu};
+    bool m_pushed_is_rhw_xform{false};
+    bool m_pushed_xform_valid{false};
+    D3DMATRIX m_pushed_world{};
+    D3DMATRIX m_pushed_view{};
+    D3DMATRIX m_pushed_proj{};
+    bool m_world_dirty{true};
+    bool m_view_dirty{true};
+    bool m_proj_dirty{true};
+    uint32_t m_pushed_tex[2]{0xFFFFFFFFu, 0xFFFFFFFFu};
+    bool m_pushed_stage_valid[2]{false, false};
+    uint32_t m_pushed_stage_cop[2]{0, 0};
+    uint32_t m_pushed_stage_cargs[2]{0, 0};
+    uint32_t m_pushed_stage_aop[2]{0, 0};
+    uint32_t m_pushed_stage_aargs[2]{0, 0};
+    DWORD m_pushed_tfactor{0};
+    uint32_t m_pushed_shader_bits{0};
+    bool m_pushed_st_enable{false};
+    uint32_t m_pushed_st_func{0};
+    DWORD m_pushed_st_fail{0};
+    DWORD m_pushed_st_zfail{0};
+    DWORD m_pushed_st_pass{0};
+    DWORD m_pushed_st_mask{0};
+    DWORD m_pushed_st_wmask{0};
+    DWORD m_pushed_st_ref{0};
+    bool m_pushed_alpha_ref_valid{false};
+    float m_pushed_alpha_ref{0.0f};
+    bool m_pushed_lighting{false};
+    bool m_pushed_fog_valid{false};
+    bool m_pushed_fog_enable{false};
+    DWORD m_pushed_fog_color{0};
+    float m_pushed_fog_start{0.0f};
+    float m_pushed_fog_end{0.0f};
+    bool m_pushed_texgen_valid[2]{false, false};
+    uint32_t m_pushed_texgen_mode[2]{0, 0};
+    uint32_t m_pushed_texgen_src[2]{0, 0};
+    bool m_pushed_texgen_has_mat[2]{false, false};
+    float m_pushed_texgen_mat[2][16]{};
+    bool m_pushed_light_valid[4]{false, false, false, false};
+    bool m_pushed_light_enabled[4]{false, false, false, false};
+    bool m_pushed_ambient_valid{false};
 
     bool m_perf_enabled{false};
     bool m_perf_has_prev_frame{false};
@@ -5159,6 +6708,20 @@ private:
     uint64_t m_perf_static_misses{0};
     uint64_t m_perf_dynamic_draws{0};
 };
+
+void DeferDestroyVkTexture(ZhrVkD3DDevice8* device, uint32_t handle)
+{
+    if (handle == 0u) return;
+    ZhrVkD3DDevice8* active = g_active_vk_device.load(std::memory_order_acquire);
+    if (device != nullptr && device == active)
+    {
+        device->DeferDestroyTexture(handle);
+    }
+    else
+    {
+        zhr_vk_destroy_texture(handle);
+    }
+}
 
 HRESULT STDMETHODCALLTYPE ZhrVkSurface8::GetDevice(IDirect3DDevice8** ppDevice)
 {
@@ -5593,7 +7156,14 @@ extern "C" void zhr_vk_mark_title_banner_dirty(void)
 extern "C" void zhr_vk_set_sim_paused(bool paused)
 {
     const bool prev = g_zhr_sim_paused.exchange(paused, std::memory_order_relaxed);
-    zhr_vk_set_freeze_time(paused);
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetFreezeTimeSynced(paused);
+    }
+    else
+    {
+        zhr_vk_set_freeze_time(paused);
+    }
     if (prev != paused)
     {
         g_zhr_title_banner_dirty.store(true, std::memory_order_relaxed);
@@ -5631,10 +7201,114 @@ extern "C" void zhr_vk_set_terrain_pass_active(bool active)
     g_zhr_terrain_pass_active.store(active, std::memory_order_relaxed);
 }
 
+extern "C" void zhr_bridge_set_material_hint(uint32_t hint)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetMaterialHint(hint);
+    }
+    else
+    {
+        zhr_vk_set_material_hint(hint);
+    }
+}
+
+extern "C" uint32_t zhr_bridge_get_graphics_mode(void)
+{
+    if (g_active_vk_device.load(std::memory_order_acquire) != nullptr)
+    {
+        return g_zhr_cached_gfx_mode.load(std::memory_order_relaxed);
+    }
+    return zhr_vk_get_graphics_mode();
+}
+
+extern "C" void zhr_bridge_set_graphics_mode(uint32_t mode, bool pbr, bool post_fx, bool remaster_tex)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetGraphicsModeSynced(mode, pbr, post_fx, remaster_tex);
+    }
+    else
+    {
+        zhr_vk_set_graphics_mode(mode, pbr, post_fx);
+        zhr_vk_set_remaster_textures(remaster_tex);
+        g_zhr_cached_gfx_mode.store(zhr_vk_get_graphics_mode(), std::memory_order_relaxed);
+    }
+}
+
+extern "C" void zhr_bridge_set_freeze_time(bool frozen)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetFreezeTimeSynced(frozen);
+    }
+    else
+    {
+        zhr_vk_set_freeze_time(frozen);
+    }
+}
+
+extern "C" void zhr_bridge_set_wireframe(bool enabled)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetWireframeSynced(enabled);
+    }
+    else
+    {
+        zhr_vk_set_wireframe(enabled);
+    }
+}
+
+extern "C" void zhr_bridge_request_capture(const char* png_path, const char* stats_path)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->RequestCapture(png_path, stats_path);
+    }
+    else
+    {
+        zhr_vk_request_capture(png_path, stats_path);
+    }
+}
+
+extern "C" void zhr_bridge_set_shader_time_override(float seconds)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->SetShaderTimeOverride(seconds);
+    }
+    else
+    {
+        zhr_vk_set_shader_time_override(seconds);
+    }
+}
+
+extern "C" bool zhr_bridge_get_last_frame_stats(ZhrVkFrameStats* out_stats)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        return dev->GetLastFrameStats(out_stats);
+    }
+    return zhr_vk_get_last_frame_stats(out_stats);
+}
+
+extern "C" void zhr_bridge_add_wind_impulse(float x, float y, float z, float strength)
+{
+    if (ZhrVkD3DDevice8* dev = g_active_vk_device.load(std::memory_order_acquire))
+    {
+        dev->AddWindImpulse(x, y, z, strength);
+    }
+    else
+    {
+        zhr_vk_add_wind_impulse(x, y, z, strength);
+    }
+}
+
 extern "C" void zhr_vk_set_cloth_hint(uint32_t hint)
 {
     g_zhr_cloth_hint.store(hint, std::memory_order_relaxed);
-    zhr_vk_set_material_hint(hint);
+    zhr_bridge_set_material_hint(hint);
 }
 
 extern "C" bool zhr_vk_sample_smooth_terrain_z(float wx, float wy, float* out_z)
@@ -5643,7 +7317,7 @@ extern "C" bool zhr_vk_sample_smooth_terrain_z(float wx, float wy, float* out_z)
     {
         return false;
     }
-    const uint32_t gfx_packed = zhr_vk_get_graphics_mode();
+    const uint32_t gfx_packed = zhr_bridge_get_graphics_mode();
     if ((gfx_packed & 0x3u) == 0u)
     {
         return false;

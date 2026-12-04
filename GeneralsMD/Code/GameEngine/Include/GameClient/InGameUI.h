@@ -847,7 +847,7 @@ protected:
 			UnicodeString name[MAX_PLAYER_COUNT];
 		};
 
-		DisplayString *labels[LabelType_Count];
+		DisplayString *labels[LabelType_Count][MAX_PLAYER_COUNT];
 		DisplayString *values[ValueType_Count][MAX_PLAYER_COUNT];
 		LastValues lastValues;
 	};

@@ -106,6 +106,7 @@ protected:
 	Color m_currTextColor,  ///< current color used in text renderer
 				m_currDropColor;  ///< current color used for shadow in text
 	ICoord2D m_size;				///< (width,height) size of rendered text
+	Int m_cachedFullWidth;			///< cached result of getWidth(-1), -1 when dirty
 	IRegion2D m_clipRegion; ///< the clipping region for text
 	UnsignedInt m_lastResourceFrame;  ///< last frame resources were used on
 

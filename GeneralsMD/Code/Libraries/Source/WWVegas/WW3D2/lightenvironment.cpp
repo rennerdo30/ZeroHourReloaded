@@ -223,6 +223,7 @@ LightEnvironmentClass::LightEnvironmentClass() :
 	LightCount(0),
 	ObjectCenter(0,0,0),
 	OutputAmbient(0,0,0),
+	m_preRenderStamp(0),
 	FillLight(),
 	FillIntensity(0.0f)
 {
@@ -239,6 +240,7 @@ void LightEnvironmentClass::Reset(const Vector3 & object_center,const Vector3 & 
 	LightCount = 0;
 	ObjectCenter = object_center;
 	OutputAmbient = ambient;
+	m_preRenderStamp = 0;
 }
 
 
@@ -320,6 +322,9 @@ void LightEnvironmentClass::Pre_Render_Update(const Matrix3D & camera_tm)
 	OutputAmbient.X = WWMath::Clamp(OutputAmbient.X,0.0f,1.0f);
 	OutputAmbient.Y = WWMath::Clamp(OutputAmbient.Y,0.0f,1.0f);
 	OutputAmbient.Z = WWMath::Clamp(OutputAmbient.Z,0.0f,1.0f);
+
+	static unsigned long long s_nextPreRenderStamp = 1;
+	m_preRenderStamp = ++s_nextPreRenderStamp;
 }
 
 void LightEnvironmentClass::Set_Lighting_LOD_Cutoff(float inten)

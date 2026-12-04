@@ -21,6 +21,33 @@
 #include "GameLogic/Pathfinder/PathfindZoneManager.h"
 #include "GameLogic/Pathfinder/ZoneBlock.h"
 
+namespace
+{
+
+zoneStorageType findZoneRepresentative(zoneStorageType* parents, Int zone, Int firstZone = 0)
+{
+	Int parent = parents[zone - firstZone];
+	while (zone != parent)
+	{
+		const Int grandparent = parents[parent - firstZone];
+		parents[zone - firstZone] = grandparent;
+		zone = grandparent;
+		parent = parents[zone - firstZone];
+	}
+	return static_cast<zoneStorageType>(zone);
+}
+
+void mergeZoneRepresentatives(zoneStorageType* parents, zoneStorageType a, zoneStorageType b, Int firstZone = 0)
+{
+	// The lowest zone number must remain the representative.
+	if (a < b)
+		parents[b - firstZone] = a;
+	else if (b < a)
+		parents[a - firstZone] = b;
+}
+
+} // namespace
+
 ZoneBlock::ZoneBlock() : m_firstZone(0),
 m_numZones(0),
 m_groundCliffZones(nullptr),
@@ -65,8 +92,8 @@ void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], 
 	UnsignedInt minZone = map[bounds.lo.x][bounds.lo.y].getZone();
 	UnsignedInt maxZone = minZone;
 
-	for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
-		for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
+	for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
+		for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
 			PathfindCell *cell = &map[i][j];
 			zoneStorageType zone = cell->getZone();
 			if (minZone>zone) minZone=zone;
@@ -123,6 +150,10 @@ void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], 
 		}
 	}
 
+	materializeZoneEquivalencies(m_groundCliffZones, m_numZones, m_firstZone);
+	materializeZoneEquivalencies(m_groundWaterZones, m_numZones, m_firstZone);
+	materializeZoneEquivalencies(m_groundRubbleZones, m_numZones, m_firstZone);
+	materializeZoneEquivalencies(m_crusherZones, m_numZones, m_firstZone);
 }
 
 //
@@ -218,66 +249,25 @@ void ZoneBlock::allocateZones()
 	m_crusherZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
 }
 
-void __fastcall ZoneBlock::resolveBlockZones(Int srcZone, Int targetZone, zoneStorageType* zoneEquivalency, Int sizeOfZE)
+void ZoneBlock::resolveZones(Int srcZone, Int targetZone, zoneStorageType* zoneParents, Int sizeOfZE)
 {
-	Int i;
-	// We have two zones being combined now. Keep the lower zone.
-	DEBUG_ASSERTCRASH(srcZone != 0 && targetZone != 0, ("Bad resolve zones	."));
-	if (targetZone < srcZone)
-	{
-		for (i = 0; i < sizeOfZE; i++)
-		{
-			if (zoneEquivalency[i] == srcZone)
-			{
-				zoneEquivalency[i] = targetZone;
-			}
-		}
-	}
-	else
-	{
-		for (i = 0; i < sizeOfZE; i++)
-		{
-			if (zoneEquivalency[i] == targetZone)
-			{
-				zoneEquivalency[i] = srcZone;
-			}
-		}
-	}
+	DEBUG_ASSERTCRASH(srcZone > 0 && srcZone < sizeOfZE && targetZone > 0 && targetZone < sizeOfZE, ("Bad resolve zones."));
+	mergeZoneRepresentatives(zoneParents, findZoneRepresentative(zoneParents, srcZone), findZoneRepresentative(zoneParents, targetZone));
 }
 
-void __fastcall ZoneBlock::resolveZones(Int srcZone, Int targetZone, zoneStorageType* zoneEquivalency, Int sizeOfZE)
+void ZoneBlock::materializeZoneEquivalencies(zoneStorageType* zoneParents, Int size, Int firstZone)
 {
-	Int i;
-	// We have two zones being combined now. Keep the lower zone.
-	DEBUG_ASSERTCRASH(srcZone != 0 && targetZone != 0, ("Bad resolve zones	."));
-	DEBUG_ASSERTCRASH(srcZone < sizeOfZE && targetZone < sizeOfZE, ("Bad resolve zones	."));
-	srcZone = zoneEquivalency[srcZone];
-	targetZone = zoneEquivalency[targetZone];
-	DEBUG_ASSERTCRASH(srcZone < sizeOfZE && targetZone < sizeOfZE, ("Bad resolve zones	."));
-	zoneStorageType finalZone;
-	if (targetZone < srcZone)
-	{
-		finalZone = zoneEquivalency[targetZone];
-	}
-	else
-	{
-		finalZone = zoneEquivalency[srcZone];
-	}
-	DEBUG_ASSERTCRASH(finalZone < sizeOfZE, ("Bad resolve zones	."));
-	for (i = 0; i < sizeOfZE; i++)
-	{
-		zoneStorageType ze = zoneEquivalency[i];
-		if (ze == targetZone || ze == srcZone)
-		{
-			zoneEquivalency[i] = finalZone;
-		}
-	}
+	// Parents always point downward, so each parent is already resolved in this pass.
+	for (Int i = 0; i < size; ++i)
+		zoneParents[i] = zoneParents[zoneParents[i] - firstZone];
 }
 
 void ZoneBlock::flattenZones(zoneStorageType* zoneArray, zoneStorageType* zoneHierarchical, Int sizeOfZones)
 {
-	Int i;
-	for (i = 0; i < sizeOfZones; i++)
+	materializeZoneEquivalencies(zoneArray, sizeOfZones);
+
+	// Preserve the original ascending substitutions against the materialized zone tables.
+	for (Int i = 0; i < sizeOfZones; ++i)
 	{
 		Int zone1 = zoneArray[i];
 		Int zone2 = zoneHierarchical[zone1];
@@ -285,47 +275,38 @@ void ZoneBlock::flattenZones(zoneStorageType* zoneArray, zoneStorageType* zoneHi
 		zone2 = zoneHierarchical[zone1];
 		zoneArray[i] = zone2;
 	}
-#if 1
-
-	for (i = 0; i < sizeOfZones; i++)
+	// Each substitution still points to a representative at or below i. Once the
+	// ascending pass completes, the table can serve as parents for the final merges.
+	for (Int i = 1; i < sizeOfZones; ++i)
 	{
-		Int zone1 = zoneArray[i];
-		Int zone2 = zoneHierarchical[i];
-		if (zone1 != zone2)
-		{
-			resolveZones(zone1, zone2, zoneArray, sizeOfZones);
-		}
+		const zoneStorageType representative = findZoneRepresentative(zoneArray, i);
+		const zoneStorageType hierarchical = zoneHierarchical[i];
+		if (representative != hierarchical)
+			resolveZones(representative, hierarchical, zoneArray, sizeOfZones);
 	}
-#endif
+	materializeZoneEquivalencies(zoneArray, sizeOfZones);
 }
 
 void ZoneBlock::applyZone(PathfindCell& targetCell, const PathfindCell& sourceCell, zoneStorageType* zoneEquivalency, Int sizeOfZE)
 {
 	DEBUG_ASSERTCRASH(sourceCell.getZone() != 0, ("Unset source zone."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()];
-	Int targetZone = zoneEquivalency[targetCell.getZone()];
+	const zoneStorageType srcZone = findZoneRepresentative(zoneEquivalency, sourceCell.getZone());
+	const zoneStorageType targetZone = findZoneRepresentative(zoneEquivalency, targetCell.getZone());
 
 	if (targetZone == 0)
 	{
 		targetCell.setZone(srcZone);
 		return;
 	}
-	if (targetZone == srcZone)
-	{
-		return;    // already match.
-	}
-	resolveZones(srcZone, targetZone, zoneEquivalency, sizeOfZE);
+	DEBUG_ASSERTCRASH(srcZone > 0 && srcZone < sizeOfZE && targetZone < sizeOfZE, ("Bad zone representative."));
+	mergeZoneRepresentatives(zoneEquivalency, srcZone, targetZone);
 }
 
 void ZoneBlock::applyBlockZone(PathfindCell& targetCell, const PathfindCell& sourceCell, zoneStorageType* zoneEquivalency, Int firstZone, Int sizeOfZE)
 {
 	DEBUG_ASSERTCRASH(sourceCell.getZone() >= firstZone && sourceCell.getZone() < firstZone + sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone() - firstZone];
-	DEBUG_ASSERTCRASH(targetCell.getZone() >= firstZone && sourceCell.getZone() < firstZone + sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int targetZone = zoneEquivalency[targetCell.getZone() - firstZone];
-	if (targetZone == srcZone)
-	{
-		return;    // already match.
-	}
-	resolveBlockZones(srcZone, targetZone, zoneEquivalency, sizeOfZE);
+	DEBUG_ASSERTCRASH(targetCell.getZone() >= firstZone && targetCell.getZone() < firstZone + sizeOfZE, ("Memory overrun - FATAL ERROR."));
+	const zoneStorageType srcZone = findZoneRepresentative(zoneEquivalency, sourceCell.getZone(), firstZone);
+	const zoneStorageType targetZone = findZoneRepresentative(zoneEquivalency, targetCell.getZone(), firstZone);
+	mergeZoneRepresentatives(zoneEquivalency, srcZone, targetZone, firstZone);
 }

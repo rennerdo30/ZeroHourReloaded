@@ -1223,21 +1223,26 @@ static void drawAudioRadii( const Drawable * drawable )
 
 #endif
 
+struct ZhrPostDrawCtx
+{
+	W3DView* view;
+	Int localPlayerIndex;
+};
+
 //-------------------------------------------------------------------------------------------------
 /** An opportunity to draw something after all drawables have been drawn once */
 //-------------------------------------------------------------------------------------------------
 static void drawablePostDraw( Drawable *draw, void *userData )
 {
-	Real FXPitch = TheTacticalView->getFXPitch();
-	if (draw->isDrawableEffectivelyHidden() || FXPitch < 0.0f)
+	if (draw->isDrawableEffectivelyHidden())
 		return;
 
+	const ZhrPostDrawCtx* ctx = static_cast<const ZhrPostDrawCtx*>(userData);
 	Object* obj = draw->getObject();
-	const Int localPlayerIndex = rts::getObservedOrLocalPlayerIndex_Safe();
 #if ENABLE_CONFIGURABLE_SHROUD
-	ObjectShroudStatus ss = (!obj || !TheGlobalData->m_shroudOn) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(localPlayerIndex);
+	ObjectShroudStatus ss = (!obj || !TheGlobalData->m_shroudOn) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(ctx->localPlayerIndex);
 #else
-	ObjectShroudStatus ss = (!obj) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(localPlayerIndex);
+	ObjectShroudStatus ss = (!obj) ? OBJECTSHROUD_CLEAR : obj->getShroudedStatus(ctx->localPlayerIndex);
 #endif
 	if (ss > OBJECTSHROUD_PARTIAL_CLEAR)
 		return;
@@ -1255,15 +1260,15 @@ static void drawablePostDraw( Drawable *draw, void *userData )
 #if defined(RTS_DEBUG)
 	// debug collision extents
 	if( TheGlobalData->m_showCollisionExtents )
-	  drawDrawableExtents( draw, userData );
+	  drawDrawableExtents( draw, ctx->view );
 
   if ( TheGlobalData->m_showAudioLocations )
-    drawAudioLocations( draw, userData );
+    drawAudioLocations( draw, ctx->view );
 #endif
 
 	// debug terrain normals at object positions
 	if( TheGlobalData->m_showTerrainNormals )
-	  drawTerrainNormal( draw, userData );
+	  drawTerrainNormal( draw, ctx->view );
 
 	TheGameClient->incrementRenderedObjectCount();
 
@@ -2073,9 +2078,13 @@ void W3DView::draw()
 	//
 	TheGameClient->resetRenderedObjectCount();
 
-	TheDisplay->beginBatch();
-	TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawablePostDraw, this );
-	TheDisplay->endBatch();
+	if (TheTacticalView->getFXPitch() >= 0.0f)
+	{
+		ZhrPostDrawCtx postCtx{ this, rts::getObservedOrLocalPlayerIndex_Safe() };
+		TheDisplay->beginBatch();
+		TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawablePostDraw, &postCtx );
+		TheDisplay->endBatch();
+	}
 
 	TheGameClient->flushTextBearingDrawables();
 

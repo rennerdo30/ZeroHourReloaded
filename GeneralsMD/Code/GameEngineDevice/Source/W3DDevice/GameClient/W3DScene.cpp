@@ -158,6 +158,10 @@ RTS3DScene::RTS3DScene()
 	m_numPotentialOccluders=0;
 	m_numPotentialOccludees=0;
 	m_numNonOccluderOrOccludee=0;
+	m_immediateRenderListValid=FALSE;
+	m_immediateRenderObjects.reserve(64);
+	m_activeDynamicLightCount=0;
+	m_sceneLightListNonEmpty=FALSE;
 	m_occludedObjectsCount=0;
 
 	if (TheGlobalData->m_maxVisibleOccluderObjects > 0)
@@ -408,6 +412,8 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 	m_numPotentialOccludees=0;
 	m_translucentObjectsCount=0;
 	m_numNonOccluderOrOccludee=0;
+	m_immediateRenderObjects.clear();
+	m_immediateRenderListValid=FALSE;
 
 	Int currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
 	if (currentFrame <= TheGlobalData->m_defaultOcclusionDelay)
@@ -450,6 +456,7 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 	}
 	else
 	{
+		m_immediateRenderListValid = TRUE;
 
 		// Loop over all top-level RenderObjects in this scene. If the bounding sphere is not in front
 		// of all the frustum planes, it is invisible.
@@ -459,6 +466,17 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 
 			if (robj->Is_Force_Visible()) {
 				robj->Set_Visible(true);
+				if (!robj->Is_Hidden() && robj->Class_ID() != RenderObjClass::CLASSID_TILEMAP)
+				{
+					drawInfo = (DrawableInfo *)robj->Get_User_Data();
+					draw = drawInfo ? drawInfo->m_drawable : nullptr;
+#ifdef USE_NON_STENCIL_OCCLUSION
+					if (!(draw && (drawInfo->m_flags & DrawableInfo::ERF_DELAYED_RENDER)))
+#else
+					if (!(draw && (drawInfo->m_flags & (DrawableInfo::ERF_DELAYED_RENDER|DrawableInfo::ERF_POTENTIAL_OCCLUDER|DrawableInfo::ERF_IS_NON_OCCLUDER_OR_OCCLUDEE))))
+#endif
+						m_immediateRenderObjects.push_back(robj);
+				}
 			} else if (robj->Is_Hidden()) {
 				robj->Set_Visible(false);
 			} else {
@@ -521,6 +539,16 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 				}
 
 				robj->Set_Visible(isVisible);
+				if (isVisible && robj->Class_ID() != RenderObjClass::CLASSID_TILEMAP)
+				{
+					draw = drawInfo ? drawInfo->m_drawable : nullptr;
+#ifdef USE_NON_STENCIL_OCCLUSION
+					if (!(draw && (drawInfo->m_flags & DrawableInfo::ERF_DELAYED_RENDER)))
+#else
+					if (!(draw && (drawInfo->m_flags & (DrawableInfo::ERF_DELAYED_RENDER|DrawableInfo::ERF_POTENTIAL_OCCLUDER|DrawableInfo::ERF_IS_NON_OCCLUDER_OR_OCCLUDEE))))
+#endif
+						m_immediateRenderObjects.push_back(robj);
+				}
 			}
 
 			///@todo: We're not using LOD yet so I disabled this code. MW
@@ -598,7 +626,10 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 	}
 
 	LightEnvironmentClass lightEnv;
+	LightEnvironmentClass* activeLightEnv = nullptr;
 	SphereClass sph = robj->Get_Bounding_Sphere();
+	Bool isInfantry = FALSE;
+	Bool hasCustomTint = FALSE;
 	drawInfo = (DrawableInfo *)robj->Get_User_Data();
 	if (drawInfo)
 	{
@@ -656,25 +687,22 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			}
 		}
 
-		if (draw->isKindOf(KINDOF_INFANTRY))
+		isInfantry = draw->isKindOf(KINDOF_INFANTRY);
+		if (isInfantry)
 		{
 			//ambient = m_infantryAmbient;  //has no effect - see comment on m_infantryAmbient
 			sceneLights = m_infantryLight;
 		}
 
-		lightEnv.Reset(sph.Center, ambient);
-
-
 		// HANDLE THE SPECIAL DRAWABLE-LEVEL COLORING SETTINGS FIRST
 
-		const Vector3 *tintColor = nullptr;
-		const Vector3 *selectionColor = nullptr;
-
-		tintColor			 = draw->getTintColor();
-		selectionColor = draw->getSelectionColor();
+		const Vector3 *tintColor = draw->getTintColor();
+		const Vector3 *selectionColor = draw->getSelectionColor();
 
 		if ( tintColor || selectionColor )
 		{
+			hasCustomTint = TRUE;
+			lightEnv.Reset(sph.Center, ambient);
 			Vector3 sumTint, temp, restore;
 
 			sumTint.Set(0,0,0);
@@ -701,14 +729,7 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			Vector3::Add(sumTint, temp, &temp );
 
 			lightEnv.Set_Output_Ambient( temp );
-
-		}
-		else // no funny coloring going on, so just add the lights normally
-		{
-			for (Int globalLightIndex = 0; globalLightIndex < m_numGlobalLights; globalLightIndex++)
-			{
-				lightEnv.Add_Light(*sceneLights[globalLightIndex]);
-			}
+			activeLightEnv = &lightEnv;
 		}
 
 		//Apply custom render pass for any drawables with heatvision enabled
@@ -755,48 +776,82 @@ void RTS3DScene::renderOneObject(RenderInfoClass &rinfo, RenderObjClass *robj, I
 			rinfo.light_environment = nullptr;
 			return;
 		}
-		else
-		{
-			lightEnv.Reset(sph.Center, ambient);
-			for (Int globalLightIndex = 0; globalLightIndex < m_numGlobalLights; globalLightIndex++)
-				lightEnv.Add_Light(*m_globalLight[globalLightIndex]);
-		}
 	}
 
 	if (!drawableHidden)
 	{
-		//standard scene lights
-		RefRenderObjListIterator it2(&LightList);
-		for (it2.First(); !it2.Is_Done(); it2.Next())
+		// Fast path: check whether any extra scene/dynamic lights actually affect this object.
+		Bool needsCustomLightEnv = hasCustomTint;
+		if (!needsCustomLightEnv && m_sceneLightListNonEmpty)
 		{
-			LightClass *pLight = (LightClass*)it2.Peek_Obj();
-			SphereClass lSph = pLight->Get_Bounding_Sphere();
-			Bool cull = (pLight->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, lSph));
-			if (!cull) {
-				lightEnv.Add_Light(*pLight);
+			RefRenderObjListIterator it2(&LightList);
+			for (it2.First(); !it2.Is_Done(); it2.Next())
+			{
+				LightClass *pLight = (LightClass*)it2.Peek_Obj();
+				if (pLight->Get_Type() != LightClass::POINT || Spheres_Intersect(sph, pLight->Get_Bounding_Sphere()))
+				{
+					needsCustomLightEnv = TRUE;
+					break;
+				}
+			}
+		}
+		if (!needsCustomLightEnv && m_activeDynamicLightCount > 0 && draw && draw->getReceivesDynamicLights())
+		{
+			for (Int di = 0; di < m_activeDynamicLightCount; ++di)
+			{
+				W3DDynamicLight* pDyna = m_activeDynamicLights[di];
+				if (pDyna->Get_Type() != LightClass::POINT || Spheres_Intersect(sph, m_activeDynamicLightSpheres[di]))
+				{
+					needsCustomLightEnv = TRUE;
+					break;
+				}
 			}
 		}
 
-    if( draw && draw->getReceivesDynamicLights() )
-    {
-		  // dynamic lights
-		  RefRenderObjListIterator dynaLightIt(&m_dynamicLightList);
-		  for (dynaLightIt.First(); !dynaLightIt.Is_Done(); dynaLightIt.Next())
-		  {
-			  W3DDynamicLight* pDyna = (W3DDynamicLight*)dynaLightIt.Peek_Obj();
-			  if (!pDyna->isEnabled()) {
-				  continue;
-			  }
-			  SphereClass lSph = pDyna->Get_Bounding_Sphere();
-			  if (pDyna->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, lSph)) {
-				  continue;
-			  }
-			  lightEnv.Add_Light(*(LightClass*)dynaLightIt.Peek_Obj());
-		  }
-    }
+		if (!needsCustomLightEnv)
+		{
+			// Reuse the precomputed per-frame global/infantry light environment directly (zero Pre_Render_Update!).
+			activeLightEnv = isInfantry ? &m_infantryLightEnv : &m_defaultLightEnv;
+		}
+		else
+		{
+			if (!hasCustomTint)
+			{
+				lightEnv.Reset(sph.Center, ambient);
+				for (Int globalLightIndex = 0; globalLightIndex < m_numGlobalLights; globalLightIndex++)
+				{
+					lightEnv.Add_Light(*sceneLights[globalLightIndex]);
+				}
+			}
+			if (m_sceneLightListNonEmpty)
+			{
+				RefRenderObjListIterator it2(&LightList);
+				for (it2.First(); !it2.Is_Done(); it2.Next())
+				{
+					LightClass *pLight = (LightClass*)it2.Peek_Obj();
+					SphereClass lSph = pLight->Get_Bounding_Sphere();
+					Bool cull = (pLight->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, lSph));
+					if (!cull) {
+						lightEnv.Add_Light(*pLight);
+					}
+				}
+			}
+			if (m_activeDynamicLightCount > 0 && draw && draw->getReceivesDynamicLights())
+			{
+				for (Int di = 0; di < m_activeDynamicLightCount; ++di)
+				{
+					W3DDynamicLight* pDyna = m_activeDynamicLights[di];
+					if (pDyna->Get_Type() == LightClass::POINT && !Spheres_Intersect(sph, m_activeDynamicLightSpheres[di])) {
+						continue;
+					}
+					lightEnv.Add_Light(*(LightClass*)pDyna);
+				}
+			}
+			lightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
+			activeLightEnv = &lightEnv;
+		}
 
-		lightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
-		rinfo.light_environment = &lightEnv;
+		rinfo.light_environment = activeLightEnv;
 
 		if (drawInfo)
 		{
@@ -904,6 +959,7 @@ void RTS3DScene::updateFixedLightEnvironments(RenderInfoClass & rinfo)
 
 	//Generate the default light environment
 	m_defaultLightEnv.Reset(Vector3(0,0,0), Get_Ambient_Light());
+	m_infantryLightEnv.Reset(Vector3(0,0,0), Get_Ambient_Light());
 	m_foggedLightEnv.Reset(Vector3(0,0,0), Get_Ambient_Light()*foggedLightFrac);
 
 	Vector3 oldDiffuse, oldAmbient;
@@ -923,6 +979,7 @@ void RTS3DScene::updateFixedLightEnvironments(RenderInfoClass & rinfo)
     oldAmbient.Cap_Absolute_To(id);
 		m_infantryLight[globalLightIndex]->Set_Ambient(oldAmbient);//CLAMPED
 		m_infantryLight[globalLightIndex]->Set_Diffuse(oldDiffuse);//CLAMPED
+		m_infantryLightEnv.Add_Light(*m_infantryLight[globalLightIndex]);
 
 		//copy the normal light for fog so we can modify it
 		m_scratchLight->Set_Transform(m_globalLight[globalLightIndex]->Get_Transform());
@@ -935,9 +992,25 @@ void RTS3DScene::updateFixedLightEnvironments(RenderInfoClass & rinfo)
 	}
 
 	m_defaultLightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
+	m_infantryLightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
 	m_foggedLightEnv.Pre_Render_Update(rinfo.Camera.Get_Transform());
 
 	m_infantryAmbient = Get_Ambient_Light();// * infantryLightScale;	//for now don't adjust ambient so that we don't lose directional lighting.
+
+	// Cache active dynamic lights once per frame so renderOneObject avoids walking the full light pool per object.
+	m_sceneLightListNonEmpty = !LightList.Is_Empty();
+	m_activeDynamicLightCount = 0;
+	RefRenderObjListIterator dynaLightIt(&m_dynamicLightList);
+	for (dynaLightIt.First(); !dynaLightIt.Is_Done(); dynaLightIt.Next())
+	{
+		W3DDynamicLight* pDyna = (W3DDynamicLight*)dynaLightIt.Peek_Obj();
+		if (pDyna->isEnabled() && m_activeDynamicLightCount < MAX_CACHED_ACTIVE_DYNAMIC_LIGHTS)
+		{
+			m_activeDynamicLights[m_activeDynamicLightCount] = pDyna;
+			m_activeDynamicLightSpheres[m_activeDynamicLightCount] = pDyna->Get_Bounding_Sphere();
+			++m_activeDynamicLightCount;
+		}
+	}
 }
 
 /**Generate custom rendering passes for each potential player color.  This is currently only used
@@ -1169,27 +1242,42 @@ void RTS3DScene::Customized_Render( RenderInfoClass &rinfo )
 	}
 #endif
 
-	// loop through all render objects in the list:
-	for (it.First(&RenderList); !it.Is_Done();)
+	if (m_immediateRenderListValid)
 	{
-		// get the render object
-		robj = it.Peek_Obj();
- 		it.Next();	//advance to next object in case this one gets deleted during renderOneObject().
-
-		if (robj->Class_ID() == RenderObjClass::CLASSID_TILEMAP)
-			continue;	//we already rendered terrain
-
-		if (robj->Is_Really_Visible()) {
-			DrawableInfo *drawInfo = (DrawableInfo *)robj->Get_User_Data();
-			Drawable *draw=nullptr;
-			if (drawInfo)
-				draw = drawInfo->m_drawable;
-#ifdef USE_NON_STENCIL_OCCLUSION
-			if (!(draw && drawInfo->m_flags & DrawableInfo::ERF_DELAYED_RENDER))	//model rendering is delayed for some reason until end of normal scene
-#else
-			if (!(draw && drawInfo->m_flags & (DrawableInfo::ERF_DELAYED_RENDER|DrawableInfo::ERF_POTENTIAL_OCCLUDER|DrawableInfo::ERF_IS_NON_OCCLUDER_OR_OCCLUDEE)))	//in this mode we delay almost all objects in order to do correct sorting with stencil.
-#endif
+		m_immediateRenderListValid = FALSE;
+		for (size_t idx = 0; idx < m_immediateRenderObjects.size(); ++idx)
+		{
+			robj = m_immediateRenderObjects[idx];
+			if (robj && robj->Is_Really_Visible())
+			{
 				renderOneObject(rinfo, robj, localPlayerIndex);
+			}
+		}
+	}
+	else
+	{
+		// loop through all render objects in the list:
+		for (it.First(&RenderList); !it.Is_Done();)
+		{
+			// get the render object
+			robj = it.Peek_Obj();
+	 		it.Next();	//advance to next object in case this one gets deleted during renderOneObject().
+
+			if (robj->Class_ID() == RenderObjClass::CLASSID_TILEMAP)
+				continue;	//we already rendered terrain
+
+			if (robj->Is_Really_Visible()) {
+				DrawableInfo *drawInfo = (DrawableInfo *)robj->Get_User_Data();
+				Drawable *draw=nullptr;
+				if (drawInfo)
+					draw = drawInfo->m_drawable;
+#ifdef USE_NON_STENCIL_OCCLUSION
+				if (!(draw && drawInfo->m_flags & DrawableInfo::ERF_DELAYED_RENDER))	//model rendering is delayed for some reason until end of normal scene
+#else
+				if (!(draw && drawInfo->m_flags & (DrawableInfo::ERF_DELAYED_RENDER|DrawableInfo::ERF_POTENTIAL_OCCLUDER|DrawableInfo::ERF_IS_NON_OCCLUDER_OR_OCCLUDEE)))	//in this mode we delay almost all objects in order to do correct sorting with stencil.
+#endif
+					renderOneObject(rinfo, robj, localPlayerIndex);
+			}
 		}
 	}
 
@@ -1458,7 +1546,6 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 					}
 					renderList++;	//advance to next object
 				}
-
 				TheDX8MeshRenderer.Flush();	//render all the submitted meshes using current stencil function
 			}
 		}
@@ -1493,7 +1580,6 @@ void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 			renderOneObject(rinfo, (*occluderList), localPlayerIndex);
 			occluderList++;	//advance to next one
 		}
-
 		TheDX8MeshRenderer.Flush();	//render all the submitted meshes using current stencil function
 
 		//We now have a stencil buffer where pixels that are occluded have a bit pattern of 1INDX000.
@@ -1861,6 +1947,8 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 	m_numPotentialOccludees=0;
 	m_translucentObjectsCount=0;
 	m_numNonOccluderOrOccludee=0;
+	m_immediateRenderObjects.clear();
+	m_immediateRenderListValid=FALSE;
 
 	Int currentFrame=0;
 	if (TheGameLogic) currentFrame = TheGameLogic->getFrame();

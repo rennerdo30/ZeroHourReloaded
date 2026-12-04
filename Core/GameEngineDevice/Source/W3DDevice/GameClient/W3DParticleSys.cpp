@@ -40,6 +40,7 @@
 
 #ifdef ZHR_USE_VULKAN
 #include "zhr_ffi.h"
+extern "C" void zhr_bridge_set_material_hint(uint32_t hint);
 namespace {
 struct ZhrParticleHintGuard
 {
@@ -50,11 +51,11 @@ struct ZhrParticleHintGuard
 			hint = 5u; // Volumetric depth-softened smoke / dust / clouds
 		else if (shaderType == ParticleSystemInfo::ADDITIVE)
 			hint = 6u; // Volumetric blackbody fire / explosions / plasma
-		zhr_vk_set_material_hint(hint);
+		zhr_bridge_set_material_hint(hint);
 	}
 	~ZhrParticleHintGuard()
 	{
-		zhr_vk_set_material_hint(0u);
+		zhr_bridge_set_material_hint(0u);
 	}
 };
 }
@@ -157,8 +158,41 @@ W3DParticleSystemManager::W3DParticleSystemManager()
 	m_angleBuffer = NEW_REF( ShareBufferClass<uint8>, (MAX_POINTS_PER_GROUP, "W3DParticleSystemManager::m_angleBuffer") );
 }
 
+#include <unordered_map>
+
+namespace {
+struct ZhrParticleTexCacheEntry
+{
+	RefCountPtr<TextureClass> texture;
+	RectClass uvRect{0.0f, 0.0f, 1.0f, 1.0f};
+	Bool useTextureAtlas{FALSE};
+};
+struct ZhrParticleTexCacheKey
+{
+	const ParticleSystemTemplate* tmpl;
+	ParticleSystemInfo::ParticleShaderType shaderType;
+	Bool canAtlas;
+	bool operator==(const ZhrParticleTexCacheKey& o) const noexcept
+	{
+		return tmpl == o.tmpl && shaderType == o.shaderType && canAtlas == o.canAtlas;
+	}
+};
+struct ZhrParticleTexCacheKeyHash
+{
+	size_t operator()(const ZhrParticleTexCacheKey& k) const noexcept
+	{
+		size_t h = std::hash<const void*>{}(k.tmpl);
+		h ^= static_cast<size_t>(k.shaderType) * 0x9E3779B97F4A7C15ULL + (h >> 2);
+		h ^= static_cast<size_t>(k.canAtlas ? 1u : 0u) * 0xBF58476D1CE4E5B9ULL;
+		return h;
+	}
+};
+static std::unordered_map<ZhrParticleTexCacheKey, ZhrParticleTexCacheEntry, ZhrParticleTexCacheKeyHash> g_zhrParticleTexCache;
+} // namespace
+
 W3DParticleSystemManager::~W3DParticleSystemManager()
 {
+	g_zhrParticleTexCache.clear();
 	delete m_pointGroup;
 
 //	W3DDisplay::m_3DScene->Remove_Render_Object( m_streakLine );
@@ -181,6 +215,7 @@ W3DParticleSystemManager::~W3DParticleSystemManager()
 
 void W3DParticleSystemManager::reset()
 {
+	g_zhrParticleTexCache.clear();
 	ParticleSystemManager::reset();
 	m_textureAtlas->Reset();
 }
@@ -306,31 +341,47 @@ void W3DParticleSystemManager::doParticles(RenderInfoClass &rinfo)
 			continue;
 		}
 
-		// TheSuperHackers @performance Ronin/Mauller 09/08/2026 Implement batched rendering for similar particles.
-		// Particles with the same properties will now be batched onto a single texture surface before being drawn.
-		// If a different particle type appears before the batch is filled, the previous batch will be drawn first.
-		RefCountPtr<TextureClass> texture;
-		texture.Assign_No_Add_Ref(W3DDisplay::m_assetManager->Get_Texture(sys->getParticleTypeName().str()));
-
-		// TheSuperHackers @performance stephanmeesters 21/11/2026 Find or insert the texture into a common texture atlas
-		// so that particles with different textures can join the same batch. Secondly, a shared blend mode is used such that
-		// both additive and alpha particles can join the same batch. To this end, alpha particles must use a premultiplied alpha texture.
+		// Cached per-template texture & texture-atlas resolution avoids string-hashed asset lookups
+		// and atlas searches for every visible particle system on every high-FPS render frame.
 		const ParticleSystemInfo::ParticleShaderType shaderType = sys->getShaderType();
+		const Bool canAtlas = canUseTextureAtlas(*sys);
+		RefCountPtr<TextureClass> texture;
 		RectClass uvRect(0.0f, 0.0f, 1.0f, 1.0f);
 		Bool useTextureAtlas = FALSE;
-		if (canUseTextureAtlas(*sys) && texture.Peek() != nullptr)
+		const ParticleSystemTemplate* sysTmpl = sys->getTemplate();
+		const ZhrParticleTexCacheKey cacheKey{ sysTmpl, shaderType, canAtlas };
+		auto cacheIt = (sysTmpl != nullptr) ? g_zhrParticleTexCache.find(cacheKey) : g_zhrParticleTexCache.end();
+		if (cacheIt != g_zhrParticleTexCache.end())
 		{
-#ifdef ZHR_USE_VULKAN
-			const bool premultiplyAtlas = false;
-#else
-			const bool premultiplyAtlas = (shaderType == ParticleSystemInfo::ALPHA);
-#endif
-			const TextureAtlasClass::TextureLocation location = m_textureAtlas->Find_Or_Insert(*texture.Peek(), premultiplyAtlas);
-			if (location.page != nullptr)
+			texture = cacheIt->second.texture;
+			uvRect = cacheIt->second.uvRect;
+			useTextureAtlas = cacheIt->second.useTextureAtlas;
+		}
+		else
+		{
+			texture.Assign_No_Add_Ref(W3DDisplay::m_assetManager->Get_Texture(sys->getParticleTypeName().str()));
+			if (canAtlas && texture.Peek() != nullptr)
 			{
-				texture = location.page;
-				uvRect = location.uvRect;
-				useTextureAtlas = TRUE;
+#ifdef ZHR_USE_VULKAN
+				const bool premultiplyAtlas = false;
+#else
+				const bool premultiplyAtlas = (shaderType == ParticleSystemInfo::ALPHA);
+#endif
+				const TextureAtlasClass::TextureLocation location = m_textureAtlas->Find_Or_Insert(*texture.Peek(), premultiplyAtlas);
+				if (location.page != nullptr)
+				{
+					texture = location.page;
+					uvRect = location.uvRect;
+					useTextureAtlas = TRUE;
+				}
+			}
+			if (sysTmpl != nullptr)
+			{
+				ZhrParticleTexCacheEntry entry;
+				entry.texture = texture;
+				entry.uvRect = uvRect;
+				entry.useTextureAtlas = useTextureAtlas;
+				g_zhrParticleTexCache.emplace(cacheKey, std::move(entry));
 			}
 		}
 

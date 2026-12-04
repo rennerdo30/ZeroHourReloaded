@@ -85,6 +85,7 @@ W3DDisplayString::W3DDisplayString()
 	m_currDropColor = 0;
 	m_size.x = 0;
 	m_size.y = 0;
+	m_cachedFullWidth = -1;
 	m_fontChanged = FALSE;
 	m_clipChanged = FALSE;
 	m_clipRegion.lo.x = 0;
@@ -132,6 +133,7 @@ void W3DDisplayString::notifyTextChanged()
 	}
 
 	// get our new text extents
+	m_cachedFullWidth = -1;
 	computeExtents();
 
 	//
@@ -265,6 +267,11 @@ void W3DDisplayString::getSize( Int *width, Int *height )
 
 Int W3DDisplayString::getWidth( Int charPos )
 {
+	if ( charPos == -1 && m_cachedFullWidth >= 0 )
+	{
+		return m_cachedFullWidth;
+	}
+
 	FontCharsClass *	font;
 	Int width = 0;
 	Int count = 0;
@@ -284,6 +291,11 @@ Int W3DDisplayString::getWidth( Int charPos )
 			}
 			count++;
 		}
+	}
+
+	if ( charPos == -1 )
+	{
+		m_cachedFullWidth = width;
 	}
 
 	return width;
@@ -314,6 +326,7 @@ void W3DDisplayString::setFont( GameFont *font )
 		m_textRendererHotKey.Set_Font( static_cast<FontCharsClass *>(boldFont->fontData) );
 	}
 	// recompute extents for text with new font
+	m_cachedFullWidth = -1;
 	computeExtents();
 
 	// set flag telling us the font has changed since last render

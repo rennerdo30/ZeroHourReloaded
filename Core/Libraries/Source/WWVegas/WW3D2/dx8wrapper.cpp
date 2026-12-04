@@ -1689,9 +1689,12 @@ void DX8_Assert()
 	DX8_THREAD_ASSERT();
 }
 
+static unsigned long long s_lastAppliedLightEnvStamp = 0;
+
 void DX8Wrapper::Begin_Scene()
 {
 	DX8_THREAD_ASSERT();
+	s_lastAppliedLightEnvStamp = 0;
 
 	DX8CALL(BeginScene());
 }
@@ -2920,8 +2923,13 @@ void DX8Wrapper::Compute_Caps(WW3DFormat display_format)
 }
 
 
+static bool s_insideSetLightEnv = false;
+
 void DX8Wrapper::Set_Light(unsigned index, const D3DLIGHT8* light)
 {
+	if (!s_insideSetLightEnv) {
+		s_lastAppliedLightEnvStamp = 0;
+	}
 	if (light) {
 		render_state.Lights[index]=*light;
 		render_state.LightEnable[index]=true;
@@ -3016,6 +3024,13 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 
 	if (light_env)
 	{
+		const unsigned long long stamp = light_env->Get_Pre_Render_Stamp();
+		if (stamp != 0 && stamp == s_lastAppliedLightEnvStamp)
+		{
+			return;
+		}
+		s_lastAppliedLightEnvStamp = stamp;
+		s_insideSetLightEnv = true;
 		int light_count = light_env->Get_Light_Count();
 		unsigned int color=Convert_Color(light_env->Get_Equivalent_Ambient(),0.0f);
 		if (RenderStates[D3DRS_AMBIENT]!=color)
@@ -3077,6 +3092,7 @@ void DX8Wrapper::Set_Light_Environment(LightEnvironmentClass* light_env)
 		for (;l<4;++l) {
 			Set_Light(l,nullptr);
 		}
+		s_insideSetLightEnv = false;
 	}
 /*	else {
 		for (int l=0;l<4;++l) {

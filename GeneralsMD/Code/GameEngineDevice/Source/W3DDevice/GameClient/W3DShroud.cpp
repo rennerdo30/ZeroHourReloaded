@@ -79,6 +79,8 @@ W3DShroud::W3DShroud()
 	m_dstTextureHeight=m_numMaxVisibleCellsY=0;
 	m_boderShroudLevel = (W3DShroudLevel)TheGlobalData->m_shroudAlpha;	//assume border is black
 	m_clearDstTexture = TRUE;	//force clearing of destination texture;
+	m_shroudUploadDirty = TRUE;
+	m_fogNeedsInterp = TRUE;
 
 	m_cellWidth=DEFAULT_SHROUD_CELL_SIZE;
 	m_cellHeight=DEFAULT_SHROUD_CELL_SIZE;
@@ -192,6 +194,8 @@ void W3DShroud::reset()
 	m_currentFogData=nullptr;
 
 	m_clearDstTexture = TRUE;	//always refill the destination texture after a reset
+	m_shroudUploadDirty = TRUE;
+	m_fogNeedsInterp = TRUE;
 }
 
 //-----------------------------------------------------------------------------
@@ -284,14 +288,26 @@ void W3DShroud::setShroudLevel(Int x, Int y, W3DShroudLevel level, Bool textureO
 			Int alphaVal = 255 - level;
 
 			UnsignedShort pixel=((blueVal>>4)&0xf) | (((greenVal>>4)&0xf)<<4) | (((redVal>>4)&0xf)<<8) | (((alphaVal>>4)&0xf)<<12);
-			m_shroudData[x + y*m_numCellsX]=pixel;
+			UnsignedShort& dstPixel = m_shroudData[x + y*m_numCellsX];
+			if (dstPixel != pixel)
+			{
+				dstPixel = pixel;
+				m_shroudUploadDirty = TRUE;
+			}
 		}
 		else
 #endif
 		{
 #ifdef DO_FOG_INTERPOLATION
 			if (!textureOnly)
-				m_finalFogData[x+y*m_numCellsX]=level;
+			{
+				const Int idx = x + y * m_numCellsX;
+				if (m_finalFogData[idx] != level)
+				{
+					m_finalFogData[idx] = level;
+					m_fogNeedsInterp = TRUE;
+				}
+			}
 #endif
 			UnsignedInt bluepixel = (UnsignedInt)((Real)level*((Real)(TheGlobalData->m_shroudColor.getAsInt()&0xff)/255.0f));
 			UnsignedInt greenpixel = (UnsignedInt)((Real)level*((Real)((TheGlobalData->m_shroudColor.getAsInt()&0xff00)>>8)/255.0f));
@@ -320,7 +336,12 @@ void W3DShroud::setShroudLevel(Int x, Int y, W3DShroudLevel level, Bool textureO
 //				bluepixel -= redpixel;
 //			}
 
-			*texel = ( ((bluepixel&0xf8) >> 3) | ((greenpixel&0xfc)<<3) | ((redpixel&0xf8)<<8));
+			const UnsignedShort newPixel = (UnsignedShort)( ((bluepixel&0xf8) >> 3) | ((greenpixel&0xfc)<<3) | ((redpixel&0xf8)<<8));
+			if (*texel != newPixel)
+			{
+				*texel = newPixel;
+				m_shroudUploadDirty = TRUE;
+			}
 		}
 		return;
 	}
@@ -377,6 +398,7 @@ void W3DShroud::fillShroudData(W3DShroudLevel level)
 		for (x=0; x<m_numCellsX; x++)
 			*ptr++=pixel;
 	}
+	m_shroudUploadDirty = TRUE;
 
 #ifdef DO_FOG_INTERPOLATION
 	//Set the final shroud state.  May differe from current state because of time interpolation.
@@ -385,6 +407,7 @@ void W3DShroud::fillShroudData(W3DShroudLevel level)
 		for (x=0; x<m_numCellsX; x++)
 			m_finalFogData[x+y*m_numCellsX]=level;
 	}
+	m_fogNeedsInterp = TRUE;
 #endif
 }
 
@@ -597,15 +620,8 @@ void W3DShroud::render(CameraClass *cam)
 		m_pDstTexture->Get_Filter().Set_Min_Filter(m_shroudFilter);
 	}
 
-	//Update video memory texture with sysmem copy
-	SurfaceClass* pDestSurface;
-	{
-		pDestSurface=m_pDstTexture->Get_Surface_Level(0);
-	}
-
 	RECT	srcRect;
 	POINT	dstPoint={1,1};	//first row/column is reserved for border.
-
 	srcRect.left=visStartX;
 	srcRect.top=visStartY;
 	srcRect.right=visEndX;
@@ -615,6 +631,14 @@ void W3DShroud::render(CameraClass *cam)
 	//interpolate current shroud state to the final one
 	interpolateFogLevels(&srcRect);
 #endif
+
+	if (!m_clearDstTexture && !m_shroudUploadDirty)
+	{
+		return;
+	}
+
+	//Update video memory texture with sysmem copy
+	SurfaceClass* pDestSurface = m_pDstTexture->Get_Surface_Level(0);
 
 	if (m_clearDstTexture)
 	{
@@ -642,6 +666,7 @@ void W3DShroud::render(CameraClass *cam)
 			}
 			pDestSurface->Unlock();
 		}
+		m_shroudUploadDirty = FALSE;
 	}
 
 	REF_PTR_RELEASE (pDestSurface);
@@ -651,32 +676,34 @@ void W3DShroud::render(CameraClass *cam)
 //-----------------------------------------------------------------------------
 void W3DShroud::interpolateFogLevels(RECT *rect)
 {
+	if (!m_fogNeedsInterp)
+		return;
+
 	static UnsignedInt prevTime = timeGetTime();
 
 	UnsignedInt timeDiff=timeGetTime()-prevTime;
 
-	if (!timeDiff)
-		return;	//no time has elapsed
+	if (timeDiff < 8u)
+		return;	//avoid spinning over 40k cells on sub-ms frames
 
 	prevTime +=timeDiff;	//update for next frame
 
 	Int maxFogChange=FOG_INTERPOLATION_RATE * (Real)timeDiff;	//maximum amount of fog change allowed in frame.
+	if (maxFogChange <= 0)
+		return;
 	if (maxFogChange > 255)
 		maxFogChange = 255;
 	W3DShroudLevel levelDelta = maxFogChange;
 
 	W3DShroudLevel *startLevel=m_currentFogData;
 	W3DShroudLevel *finalLevel=m_finalFogData;
+	Bool anyRemaining = FALSE;
 
 	for (Int j=0; j<m_numCellsY; j++)
 	{
 		for (Int i=0; i<m_numCellsX; i++,startLevel++,finalLevel++)
 			if (*startLevel != *finalLevel)
 			{
-				//fog needs fading.
-				if (*startLevel == *finalLevel)
-					continue;
-				else
 				if (*finalLevel < *startLevel)
 				{
 					if ((*startLevel - *finalLevel) < levelDelta)
@@ -685,7 +712,6 @@ void W3DShroud::interpolateFogLevels(RECT *rect)
 						*startLevel -= levelDelta;
 				}
 				else
-				if (*finalLevel > *startLevel)
 				{
 					if ((*finalLevel - *startLevel) < levelDelta)
 						*startLevel = *finalLevel;	//change too large so clamp to final value.
@@ -693,8 +719,11 @@ void W3DShroud::interpolateFogLevels(RECT *rect)
 						*startLevel += levelDelta;
 				}
 				setShroudLevel(i,j,*startLevel,TRUE);
+				if (*startLevel != *finalLevel)
+					anyRemaining = TRUE;
 			}
 	}
+	m_fogNeedsInterp = anyRemaining;
 }
 
 //-----------------------------------------------------------------------------

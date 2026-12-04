@@ -123,6 +123,13 @@ static void drawFramerateBar();
 extern "C" void zhr_vk_set_mesh_smoothing(bool enabled);
 extern "C" bool zhr_vk_get_mesh_smoothing(void);
 extern "C" void zhr_vk_mark_title_banner_dirty(void);
+extern "C" uint32_t zhr_bridge_get_graphics_mode(void);
+extern "C" void zhr_bridge_set_graphics_mode(uint32_t mode, bool pbr, bool post_fx, bool remaster_tex);
+extern "C" void zhr_bridge_set_freeze_time(bool frozen);
+extern "C" void zhr_bridge_set_wireframe(bool enabled);
+extern "C" void zhr_bridge_request_capture(const char* png_path, const char* stats_path);
+extern "C" void zhr_bridge_set_shader_time_override(float seconds);
+extern "C" bool zhr_bridge_get_last_frame_stats(ZhrVkFrameStats* out_stats);
 #endif
 
 
@@ -1195,7 +1202,14 @@ void W3DDisplay::updatePerformanceMetrics()
 	Real elapsedSeconds = (Real)timeDiff / (Real)freq64;
 
 	addFpsSample(elapsedSeconds);
-	m_averageFPS = calculateAverageFPS(1.0f); // 1.0s window for smooth Dynamic LOD tracking and UI matching
+	// At high frame rates (500-1000+ FPS), scanning 1.0s of history every frame touches
+	// ~1000 ring-buffer entries per frame. Refresh the smoothed 1s average at ~60 Hz.
+	static Int64 s_lastAvgFpsCalcTime64 = 0;
+	if (m_averageFPS <= 0.0f || s_lastAvgFpsCalcTime64 == 0 || (time64 - s_lastAvgFpsCalcTime64) * 60 >= freq64)
+	{
+		m_averageFPS = calculateAverageFPS(1.0f); // 1.0s window for smooth Dynamic LOD tracking and UI matching
+		s_lastAvgFpsCalcTime64 = time64;
+	}
 
 	m_lastUpdateTime64 = time64;
 }
@@ -1977,7 +1991,7 @@ void W3DDisplay::update()
 	}
 
 	//update state of all the terrain tracks (fade, remove, etc.)
-	if (TheGlobalData->m_loadScreenRender != TRUE)
+	if (TheGlobalData->m_loadScreenRender != TRUE && TheGameLogic->hasUpdated())
 	{
 		if (TheTerrainTracksRenderObjClassSystem)
 			TheTerrainTracksRenderObjClassSystem->update();
@@ -3491,7 +3505,7 @@ Bool W3DDisplay::hasVulkanRemasterBackend() const
 void W3DDisplay::getVulkanRemasterSettings(UnsignedInt &mode, Bool &pbrWaterSsao, Bool &hdrPostFx, Bool &remasterTextures, Bool &meshSmoothing) const
 {
 #ifdef ZHR_VULKAN_BACKEND
-	const UnsignedInt packed = zhr_vk_get_graphics_mode();
+	const UnsignedInt packed = zhr_bridge_get_graphics_mode();
 	mode = packed & 0x3u;
 	pbrWaterSsao = ((packed >> 2) & 0x1u) != 0u ? TRUE : FALSE;
 	hdrPostFx = ((packed >> 3) & 0x1u) != 0u ? TRUE : FALSE;
@@ -3514,8 +3528,7 @@ void W3DDisplay::setVulkanRemasterSettings(UnsignedInt mode, Bool pbrWaterSsao, 
 	const bool pbr = (mode != 0u) && (pbrWaterSsao != FALSE);
 	const bool postFx = (mode != 0u) && (hdrPostFx != FALSE);
 	const bool remasterTex = (mode != 0u) && (remasterTextures != FALSE);
-	zhr_vk_set_graphics_mode(mode, pbr, postFx);
-	zhr_vk_set_remaster_textures(remasterTex);
+	zhr_bridge_set_graphics_mode(mode, pbr, postFx, remasterTex);
 	zhr_vk_set_mesh_smoothing(meshSmoothing != FALSE);
 	zhr_vk_mark_title_banner_dirty();
 #else
@@ -3526,7 +3539,7 @@ void W3DDisplay::setVulkanRemasterSettings(UnsignedInt mode, Bool pbrWaterSsao, 
 void W3DDisplay::setVulkanFreezeTime(Bool frozen)
 {
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_set_freeze_time(frozen != FALSE);
+	zhr_bridge_set_freeze_time(frozen != FALSE);
 #else
 	(void)frozen;
 #endif
@@ -3535,7 +3548,7 @@ void W3DDisplay::setVulkanFreezeTime(Bool frozen)
 void W3DDisplay::setVulkanWireframe(Bool enabled)
 {
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_set_wireframe(enabled != FALSE);
+	zhr_bridge_set_wireframe(enabled != FALSE);
 #else
 	(void)enabled;
 #endif
@@ -3544,7 +3557,7 @@ void W3DDisplay::setVulkanWireframe(Bool enabled)
 void W3DDisplay::requestVulkanCapture(const char* pngPath, const char* statsPath)
 {
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_request_capture(pngPath, statsPath);
+	zhr_bridge_request_capture(pngPath, statsPath);
 #else
 	(void)pngPath; (void)statsPath;
 #endif
@@ -3554,7 +3567,7 @@ Bool W3DDisplay::getVulkanLastFrameStats(VulkanFrameBenchmarkStats& outStats) co
 {
 #ifdef ZHR_VULKAN_BACKEND
 	ZhrVkFrameStats raw{};
-	if (!zhr_vk_get_last_frame_stats(&raw))
+	if (!zhr_bridge_get_last_frame_stats(&raw))
 		return FALSE;
 	outStats.frameIndex = raw.frame_index;
 	outStats.width = raw.width;
@@ -3598,7 +3611,7 @@ void W3DDisplay::getVulkanDeviceName(char* outBuf, size_t outCap) const
 void W3DDisplay::setVulkanShaderTimeOverride(Real seconds)
 {
 #ifdef ZHR_VULKAN_BACKEND
-	zhr_vk_set_shader_time_override(static_cast<float>(seconds));
+	zhr_bridge_set_shader_time_override(static_cast<float>(seconds));
 #else
 	(void)seconds;
 #endif

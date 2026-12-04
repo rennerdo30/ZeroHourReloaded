@@ -70,6 +70,7 @@
 
 #if defined(ZHR_USE_VULKAN)
 #include <zhr_ffi.h>
+extern "C" void zhr_bridge_set_material_hint(uint32_t hint);
 #endif
 
 
@@ -1566,8 +1567,8 @@ void WaterRenderObjClass::Render(RenderInfoClass & rinfo)
 		// Scope the Vulkan water material hint strictly to the water surface passes so
 		// the skybox and m_waterTrackSystem (breaking beach surf ribbons) keep their own shading.
 		struct ZhrVulkanWaterGuard {
-			ZhrVulkanWaterGuard() { zhr_vk_set_material_hint(1u); }
-			~ZhrVulkanWaterGuard() { zhr_vk_set_material_hint(0u); }
+			ZhrVulkanWaterGuard() { zhr_bridge_set_material_hint(1u); }
+			~ZhrVulkanWaterGuard() { zhr_bridge_set_material_hint(0u); }
 		} zhrWaterGuard;
 #endif
 

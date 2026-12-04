@@ -94,9 +94,26 @@ uint32_t zhrClassifyClothMeshName(const char* name)
 struct ZhrClothHintGuard
 {
 	uint32_t activeHint{0u};
-	explicit ZhrClothHintGuard(const char* meshName)
+	explicit ZhrClothHintGuard(const void* cacheKey, const char* meshName)
 	{
-		activeHint = zhrClassifyClothMeshName(meshName);
+		// Direct-mapped pointer cache avoids 14 case-insensitive substring scans per mesh draw.
+		struct CacheEntry { const void* key; uint8_t hint; };
+		static CacheEntry s_cache[4096] = {};
+		const uintptr_t h = (reinterpret_cast<uintptr_t>(cacheKey) >> 4) ^ (reinterpret_cast<uintptr_t>(cacheKey) >> 16);
+		CacheEntry& slot = s_cache[h & 4095u];
+		if (slot.key == cacheKey && cacheKey != nullptr)
+		{
+			activeHint = slot.hint;
+		}
+		else
+		{
+			activeHint = zhrClassifyClothMeshName(meshName);
+			if (cacheKey != nullptr)
+			{
+				slot.key = cacheKey;
+				slot.hint = static_cast<uint8_t>(activeHint);
+			}
+		}
 		if (activeHint != 0u)
 		{
 			zhr_vk_set_cloth_hint(activeHint);
@@ -1934,7 +1951,7 @@ void DX8TextureCategoryClass::Render()
 		//(gth) this if statement's contents are not tabbed to avoid perforce merge problems...
 		if (!DX8RendererDebugger::Is_Enabled() || !mesh->Is_Disabled_By_Debugger()) {
 #ifdef ZHR_USE_VULKAN
-		ZhrClothHintGuard zhrClothGuard(mesh->Get_Name());
+		ZhrClothHintGuard zhrClothGuard(mesh->Peek_Model(), mesh->Get_Name());
 #endif
 
 		if ((!!mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SORT)) && WW3D::Is_Sorting_Enabled()) {

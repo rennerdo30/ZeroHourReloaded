@@ -1,5 +1,9 @@
 //! C-ABI entry points for linking ZeroHourReloaded Rust subsystems (including Vulkan) into C++.
 
+mod batch;
+
+pub use batch::zhr_vk_execute_batch;
+
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Mutex, OnceLock};
 
@@ -639,7 +643,24 @@ pub extern "C" fn zhr_vk_set_stencil_state(
 ) {
     let mut guard = vk_state().lock().expect("vk state poisoned");
     if let Some(ren) = guard.renderer.as_mut() {
-        let cmp = match func {
+        ren.set_stencil(stencil_state(
+            enabled,
+            func,
+            [fail_op, depth_fail_op, pass_op],
+            [compare_mask, write_mask, reference],
+        ));
+    }
+}
+
+fn stencil_state(
+    enabled: bool,
+    func: u32,
+    [fail_op, depth_fail_op, pass_op]: [u32; 3],
+    [compare_mask, write_mask, reference]: [u32; 3],
+) -> StencilState {
+    StencilState {
+        enabled,
+        func: match func {
             0 => DepthCompare::Never,
             1 => DepthCompare::Less,
             2 => DepthCompare::Equal,
@@ -648,17 +669,13 @@ pub extern "C" fn zhr_vk_set_stencil_state(
             5 => DepthCompare::NotEqual,
             6 => DepthCompare::GreaterEqual,
             _ => DepthCompare::Always,
-        };
-        ren.set_stencil(StencilState {
-            enabled,
-            func: cmp,
-            fail_op: StencilOp::from_d3d(fail_op),
-            depth_fail_op: StencilOp::from_d3d(depth_fail_op),
-            pass_op: StencilOp::from_d3d(pass_op),
-            compare_mask: compare_mask & 0xFF,
-            write_mask: write_mask & 0xFF,
-            reference: reference & 0xFF,
-        });
+        },
+        fail_op: StencilOp::from_d3d(fail_op),
+        depth_fail_op: StencilOp::from_d3d(depth_fail_op),
+        pass_op: StencilOp::from_d3d(pass_op),
+        compare_mask: compare_mask & 0xFF,
+        write_mask: write_mask & 0xFF,
+        reference: reference & 0xFF,
     }
 }
 
@@ -1041,6 +1058,72 @@ pub unsafe extern "C" fn zhr_vk_draw_dynamic(
         return 0;
     };
     i32::from(ren.draw_dynamic(verts, inds).is_ok())
+}
+
+/// Draws persistent indexed geometry, optionally setting the world transform under the same lock.
+///
+/// # Safety
+/// A non-null `world_mat16` must point to 16 readable column-major `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zhr_vk_draw_indexed_world(
+    vb: u32,
+    ib: u32,
+    index_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    world_mat16: *const f32,
+) -> i32 {
+    if vb == 0 || ib == 0 || index_count == 0 {
+        return 0;
+    }
+    // SAFETY: The caller guarantees a readable matrix when the pointer is non-null.
+    let world = unsafe { world_mat16.cast::<[f32; 16]>().as_ref() };
+    draw_with_world(world, |ren| {
+        ren.draw_indexed(
+            BufferId(vb),
+            BufferId(ib),
+            index_count,
+            first_index,
+            vertex_offset,
+        )
+    })
+}
+
+/// Draws transient indexed vertices, optionally setting the world transform under the same lock.
+///
+/// # Safety
+/// `vertices` and `indices` must point to `vertex_count` and `index_count` readable elements.
+/// A non-null `world_mat16` must point to 16 readable column-major `f32` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zhr_vk_draw_ww3d_world(
+    vertices: *const VertexWw3d,
+    vertex_count: u32,
+    indices: *const u16,
+    index_count: u32,
+    world_mat16: *const f32,
+) -> i32 {
+    if vertices.is_null() || indices.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller guarantees valid geometry and an optional readable matrix.
+    let verts = unsafe { std::slice::from_raw_parts(vertices, vertex_count as usize) };
+    let inds = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
+    let world = unsafe { world_mat16.cast::<[f32; 16]>().as_ref() };
+    draw_with_world(world, |ren| ren.draw_dynamic(verts, inds))
+}
+
+fn draw_with_world(
+    world: Option<&[f32; 16]>,
+    draw: impl FnOnce(&mut VulkanRenderer) -> zhr_vulkan::error::Result<()>,
+) -> i32 {
+    let mut guard = vk_state().lock().expect("vk state poisoned");
+    let Some(ren) = guard.renderer.as_mut() else {
+        return 0;
+    };
+    if let Some(world) = world {
+        ren.set_world(Mat4::from_cols_array(world));
+    }
+    i32::from(draw(ren).is_ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,6 +1656,8 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
+    static VK_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn c_banner_is_valid_utf8() {
         let ptr = zhr_rust_banner();
@@ -1589,7 +1674,8 @@ mod tests {
 
     #[test]
     fn c_abi_headless_lifecycle_works() {
-        assert_eq!(zhr_vk_init_headless(64, 64, false), 1);
+        let _serial = VK_TESTS.lock().unwrap();
+        assert_eq!(zhr_vk_init_headless(64, 64, true), 1);
         assert!(zhr_vk_device_count() >= 1);
         assert!(zhr_vk_selected_device() >= 0);
         let name_ptr = zhr_vk_device_name(zhr_vk_selected_device());
@@ -1635,8 +1721,191 @@ mod tests {
                     || (stats.gpu_frame_ms.is_finite() && stats.gpu_frame_ms >= 0.0)
             );
         }
+
+        let vertices = [
+            VertexWw3d::colored([0.0, 0.0, 0.0], [1.0; 4]),
+            VertexWw3d::colored([16.0, 0.0, 0.0], [1.0; 4]),
+            VertexWw3d::colored([16.0, 16.0, 0.0], [1.0; 4]),
+            VertexWw3d::colored([0.0, 16.0, 0.0], [1.0; 4]),
+        ];
+        let indices = [0, 1, 2, 0, 2, 3];
+        let world = Mat4::from_translation(Vec3::new(32.0, 0.0, 0.0)).to_cols_array();
+        let projection = zhr_vulkan::types::ortho_2d(64.0, 64.0).to_cols_array();
+        let vb = unsafe { zhr_vk_create_vertex_buffer(vertices.as_ptr(), vertices.len()) };
+        let ib = unsafe { zhr_vk_create_index_buffer(indices.as_ptr(), indices.len()) };
+        unsafe { zhr_vk_set_transform(2, projection.as_ptr()) };
+        zhr_vk_set_shader(ShaderKey::UI_2D.0);
+
+        let render = |draw: &dyn Fn() -> i32| {
+            assert_eq!(zhr_vk_begin_frame(), 1);
+            assert_eq!(zhr_vk_clear(true, true, 0.0, 0.0, 0.0, 1.0, 1.0, 0), 1);
+            assert_eq!(draw(), 1);
+            assert_eq!(zhr_vk_end_frame(), 1);
+            let mut state = vk_state().lock().unwrap();
+            let renderer = state.renderer.as_mut().unwrap();
+            let pixels = renderer.readback_rgba8().unwrap();
+            assert_eq!(renderer.validation_error_count(), 0);
+            pixels
+        };
+        let legacy = render(&|| {
+            unsafe { zhr_vk_set_transform(0, world.as_ptr()) };
+            zhr_vk_draw_indexed(vb, ib, 6, 0, 0)
+        });
+        let identity = Mat4::IDENTITY.to_cols_array();
+        unsafe { zhr_vk_set_transform(0, identity.as_ptr()) };
+        let indexed =
+            render(&|| unsafe { zhr_vk_draw_indexed_world(vb, ib, 6, 0, 0, world.as_ptr()) });
+        let dynamic = |world| unsafe {
+            zhr_vk_draw_ww3d_world(vertices.as_ptr(), 4, indices.as_ptr(), 6, world)
+        };
+        assert!(legacy == indexed);
+        assert!(legacy == render(&|| dynamic(std::ptr::null())));
+        unsafe { zhr_vk_set_transform(0, identity.as_ptr()) };
+        assert!(legacy == render(&|| dynamic(world.as_ptr())));
+        assert!(legacy != render(&|| dynamic(identity.as_ptr())));
+        zhr_vk_destroy_buffer(vb);
+        zhr_vk_destroy_buffer(ib);
+
         assert!(!unsafe { zhr_vk_get_last_frame_stats(std::ptr::null_mut()) });
         zhr_vk_shutdown();
         assert!(!unsafe { zhr_vk_get_last_frame_stats(&mut stats) });
+    }
+
+    #[test]
+    fn c_abi_batch_matches_individual_state_and_draw_calls() {
+        let _serial = VK_TESTS.lock().unwrap();
+        let submit = |words: &[u32]| unsafe {
+            zhr_vk_execute_batch(words.as_ptr().cast(), size_of_val(words) as u32)
+        };
+        assert_eq!(unsafe { zhr_vk_execute_batch(std::ptr::null(), 0) }, 1);
+        assert_eq!(submit(&[1, 0]), 0);
+        assert_eq!(zhr_vk_init_headless(64, 64, true), 1);
+        zhr_vk_set_graphics_mode(0, false, false);
+
+        let vertices = [
+            VertexWw3d::colored([0.0, 0.0, 0.0], [1.0; 4]),
+            VertexWw3d::colored([16.0, 0.0, 0.0], [1.0; 4]),
+            VertexWw3d::colored([0.0, 16.0, 0.0], [1.0; 4]),
+        ];
+        let indices = [0, 1, 2];
+        let vb = unsafe { zhr_vk_create_vertex_buffer(vertices.as_ptr(), vertices.len()) };
+        let ib = unsafe { zhr_vk_create_index_buffer(indices.as_ptr(), indices.len()) };
+        let red =
+            unsafe { zhr_vk_create_texture_rgba8(1, 1, [255, 0, 0, 255].as_ptr(), 4, false, true) };
+        let green =
+            unsafe { zhr_vk_create_texture_rgba8(1, 1, [0, 255, 0, 255].as_ptr(), 4, false, true) };
+        assert!([vb, ib, red, green].iter().all(|id| *id != 0));
+
+        let projection = zhr_vulkan::types::ortho_2d(64.0, 64.0).to_cols_array();
+        let view = Mat4::IDENTITY.to_cols_array();
+        let worlds = [
+            Vec3::ZERO,
+            Vec3::X * 24.0,
+            Vec3::Y * 24.0,
+            Vec3::new(24.0, 24.0, 0.0),
+        ]
+        .map(|translation| Mat4::from_translation(translation).to_cols_array());
+        let textured = ShaderKey::UI_2D.0;
+        let untextured = textured & !(1 << ShaderKey::SHIFT_TEXTURING);
+
+        let render = |draw: &dyn Fn()| {
+            assert_eq!(zhr_vk_begin_frame(), 1);
+            assert_eq!(zhr_vk_clear(true, true, 0.0, 0.0, 0.0, 1.0, 1.0, 0), 1);
+            draw();
+            assert_eq!(zhr_vk_end_frame(), 1);
+            let mut state = vk_state().lock().unwrap();
+            let renderer = state.renderer.as_mut().unwrap();
+            let pixels = renderer.readback_rgba8().unwrap();
+            assert_eq!(renderer.validation_error_count(), 0);
+            assert_eq!(renderer.last_frame_stats().draw_calls, 4);
+            pixels
+        };
+        let legacy = render(&|| {
+            unsafe {
+                zhr_vk_set_transform(1, view.as_ptr());
+                zhr_vk_set_transform(2, projection.as_ptr());
+            }
+            zhr_vk_set_shader(textured);
+            for (i, world) in worlds.iter().enumerate() {
+                zhr_vk_set_texture(if i % 2 == 0 { red } else { green });
+                if i == 2 {
+                    zhr_vk_set_shader(untextured);
+                } else if i == 3 {
+                    zhr_vk_set_shader(textured);
+                }
+                unsafe { zhr_vk_set_transform(0, world.as_ptr()) };
+                let result = if i < 2 {
+                    zhr_vk_draw_indexed(vb, ib, 3, 0, 0)
+                } else {
+                    unsafe {
+                        zhr_vk_draw_dynamic(
+                            vertices.as_ptr(),
+                            vertices.len(),
+                            indices.as_ptr(),
+                            indices.len(),
+                        )
+                    }
+                };
+                assert_eq!(result, 1);
+            }
+        });
+
+        // Use literal wire opcodes here so changing the decoder cannot also change the fixture.
+        let append_geometry = |words: &mut Vec<u32>| {
+            for v in &vertices {
+                words.extend(
+                    v.position
+                        .into_iter()
+                        .chain(v.normal)
+                        .chain(v.color)
+                        .chain(v.uv0)
+                        .chain(v.uv1)
+                        .map(f32::to_bits),
+                );
+            }
+            // Three u16 indices span two words. Deliberately use nonzero padding.
+            words.extend([0x0001_0000, 0xABCD_0002]);
+        };
+        let mut words = vec![8];
+        words.extend(view.map(f32::to_bits));
+        words.push(9);
+        words.extend(projection.map(f32::to_bits));
+        words.extend([1, textured, 3, red, 7]);
+        words.extend(worlds[0].map(f32::to_bits));
+        words.extend([19, vb, ib, 3, 0, 0, 3, green, 20, vb, ib, 3, 0, 0]);
+        words.extend(worlds[1].map(f32::to_bits));
+        words.extend([1, untextured, 3, red, 7]);
+        words.extend(worlds[2].map(f32::to_bits));
+        words.extend([21, 3, 3]);
+        append_geometry(&mut words);
+        words.extend([1, textured, 3, green, 22, 3, 3]);
+        words.extend(worlds[3].map(f32::to_bits));
+        append_geometry(&mut words);
+
+        let batch = render(&|| assert_eq!(submit(&words), 1));
+        assert!(
+            legacy == batch,
+            "batch output differs from individual calls"
+        );
+        for (x, y, rgb) in [
+            (4, 4, [255, 0, 0]),
+            (28, 4, [0, 255, 0]),
+            (4, 28, [255, 255, 255]),
+            (28, 28, [0, 255, 0]),
+        ] {
+            let offset = (y * 64 + x) * 4;
+            assert_eq!(batch[offset..offset + 3], rgb);
+        }
+
+        assert_eq!(submit(&[u32::MAX]), 0);
+        assert_eq!(submit(&[18, 0, 1, 0, 1]), 0);
+        assert_eq!(submit(&[21, u32::MAX, u32::MAX]), 0);
+        assert_eq!(submit(&[20, vb, ib, 3, 0, 0]), 0);
+        let truncated = &words[words.len() - (3 + 16 + 3 * 14 + 2)..words.len() - 1];
+        assert_eq!(submit(truncated), 0);
+        let bad_pointer = unsafe { words.as_ptr().cast::<u8>().add(1) };
+        assert_eq!(unsafe { zhr_vk_execute_batch(bad_pointer, 4) }, 0);
+        assert_eq!(unsafe { zhr_vk_execute_batch(words.as_ptr().cast(), 3) }, 0);
+        zhr_vk_shutdown();
     }
 }
