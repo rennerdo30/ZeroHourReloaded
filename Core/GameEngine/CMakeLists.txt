@@ -103,6 +103,7 @@ set(GAMEENGINE_SRC
 #    Include/Common/Recorder.h
 #    Include/Common/Registry.h
     Include/Common/ReplaySimulation.h
+    Include/Common/ZhrBenchmark.h
 #    Include/Common/ResourceGatheringManager.h
 #    Include/Common/Science.h
 #    Include/Common/ScopedMutex.h

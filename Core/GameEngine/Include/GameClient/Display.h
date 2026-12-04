@@ -246,6 +246,46 @@ public:
 		(void)pngPath; (void)statsPath;
 	}
 
+	struct VulkanFrameBenchmarkStats
+	{
+		UnsignedInt64 frameIndex;
+		UnsignedInt width;
+		UnsignedInt height;
+		UnsignedInt drawCalls;
+		UnsignedInt triangles;
+		UnsignedInt pipelineBinds;
+		UnsignedInt textureBinds;
+		UnsignedInt liveTextures;
+		UnsignedInt remasteredTextures;
+		UnsignedInt msaaSamples;
+		UnsignedInt smaaEnabled;
+		UnsignedInt graphicsMode;
+		UnsignedInt pbrLighting;
+		UnsignedInt postFx;
+		UnsignedInt remasterTextures;
+		UnsignedInt meshSmoothing;
+		UnsignedInt isOffscreen;
+		double cpuBeginMs;
+		double cpuSubmitMs;
+		double cpuPresentMs;
+		double gpuFrameMs;
+		UnsignedInt64 vramUsedBytes;
+		UnsignedInt64 vramBudgetBytes;
+	};
+	virtual Bool getVulkanLastFrameStats(VulkanFrameBenchmarkStats& outStats) const
+	{
+		(void)outStats;
+		return FALSE;
+	}
+	virtual void getVulkanDeviceName(char* outBuf, size_t outCap) const
+	{
+		if (outBuf && outCap > 0) outBuf[0] = '\0';
+	}
+	virtual void setVulkanShaderTimeOverride(Real seconds)
+	{
+		(void)seconds;
+	}
+
 protected:
 	virtual void onBeginBatch() { }
 	virtual void onEndBatch() { }

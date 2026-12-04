@@ -407,6 +407,35 @@ pub struct RenderStats {
     pub texture_binds: u32,
 }
 
+/// Benchmark telemetry shared with the C ABI (`ZhrVkFrameStats`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VkFrameTelemetry {
+    pub frame_index: u64,
+    pub width: u32,
+    pub height: u32,
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub pipeline_binds: u32,
+    pub texture_binds: u32,
+    pub live_textures: u32,
+    pub remastered_textures: u32,
+    pub msaa_samples: u32,
+    pub smaa_enabled: u32,
+    pub graphics_mode: u32,
+    pub pbr_lighting: u32,
+    pub post_fx: u32,
+    pub remaster_textures: u32,
+    pub mesh_smoothing: u32,
+    pub is_offscreen: u32,
+    pub cpu_begin_ms: f64,
+    pub cpu_submit_ms: f64,
+    pub cpu_present_ms: f64,
+    pub gpu_frame_ms: f64,
+    pub vram_used_bytes: u64,
+    pub vram_budget_bytes: u64,
+}
+
 /// Opaque GPU resource handles.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -64,6 +64,7 @@
 #include "Common/DamageFX.h"
 #include "Common/MultiplayerSettings.h"
 #include "Common/Recorder.h"
+#include "Common/ZhrBenchmark.h"
 #include "Common/SpecialPower.h"
 #include "Common/TerrainTypes.h"
 #include "Common/Upgrade.h"
@@ -866,6 +867,11 @@ Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 	const Bool useFastMode = TheGlobalData->m_TiVOFastMode && TheGameLogic->isInReplayGame();
 #endif
 
+	if (ZhrBenchmark::isFastForwarding() || ZhrBenchmark::isLockstepRender())
+	{
+		return true;
+	}
+
 	if (useFastMode || logicTimeScaleFps >= maxRenderFps)
 	{
 		// Logic time scale is uncapped or larger equal Render FPS. Update straight away.
@@ -896,6 +902,8 @@ DECLARE_PERF_TIMER(GameEngine_update)
  */
 void GameEngine::update()
 {
+	ZhrBenchmark::onEnginePreUpdate(m_logicTimeAccumulator);
+
 	// Optional headless automated skirmish launcher (only active when `ZHR_HEADLESS_SKIRMISH_MAP` is set).
 	// Fires on the first update tick after init() & resetSubsystems(), identical to clicking Start in Skirmish.
 	{
@@ -1090,7 +1098,9 @@ void GameEngine::update()
 		// TheSuperHackers @info Ignores frozen time because the script engine needs updating in the logic update regardless.
 		if (canUpdateGameLogic(FramePacer::IgnoreFrozenTime))
 		{
+			ZhrBenchmark::onPreLogicTick();
 			TheGameLogic->UPDATE();
+			ZhrBenchmark::onPostLogicTick();
 
 			if (!TheFramePacer->isTimeFrozen())
 			{

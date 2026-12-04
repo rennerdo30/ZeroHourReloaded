@@ -69,6 +69,41 @@ int32_t zhr_vk_resize(uint32_t width, uint32_t height);
 int32_t zhr_vk_begin_frame(void);
 int32_t zhr_vk_end_frame(void);
 
+typedef struct ZhrVkFrameStats {
+    uint64_t frame_index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t draw_calls;
+    uint32_t triangles;
+    uint32_t pipeline_binds;
+    uint32_t texture_binds;
+    uint32_t live_textures;
+    uint32_t remastered_textures;
+    uint32_t msaa_samples;
+    uint32_t smaa_enabled;
+    uint32_t graphics_mode;
+    uint32_t pbr_lighting;
+    uint32_t post_fx;
+    uint32_t remaster_textures;
+    uint32_t mesh_smoothing;
+    uint32_t is_offscreen;
+    double cpu_begin_ms;
+    double cpu_submit_ms;
+    double cpu_present_ms;
+    double gpu_frame_ms;
+    uint64_t vram_used_bytes;
+    uint64_t vram_budget_bytes;
+} ZhrVkFrameStats;
+
+// Returns false before the first frame. Offscreen present time is -1.
+// GPU time is for the same frame offscreen, or the latest collected frame with a swapchain.
+// Unavailable GPU time is -1. Unavailable VRAM usage and budget are 0.
+bool zhr_vk_get_last_frame_stats(ZhrVkFrameStats* out_stats);
+// Returns bytes written excluding the NUL terminator.
+size_t zhr_vk_get_device_name(char* out_buf, size_t out_cap);
+// Pass a negative value to resume the renderer's normal shader clock.
+void zhr_vk_set_shader_time_override(float seconds);
+
 int32_t zhr_vk_clear(
     bool clear_color,
     bool clear_depth_stencil,

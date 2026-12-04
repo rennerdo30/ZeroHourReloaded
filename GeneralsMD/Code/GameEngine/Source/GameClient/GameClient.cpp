@@ -37,6 +37,7 @@
 #include "Common/GameEngine.h"
 #include "Common/GameState.h"
 #include "Common/Recorder.h"
+#include "Common/ZhrBenchmark.h"
 #include "Common/GameUtility.h"
 #include "Common/GlobalData.h"
 #include "Common/PerfTimer.h"
@@ -717,7 +718,12 @@ void GameClient::update()
 	// redraw all views, update the GUI
 	//if(TheGameLogic->getFrame() >= 2)
 
-		TheDisplay->DRAW();
+		if (!ZhrBenchmark::shouldSuppressDraw())
+		{
+			ZhrBenchmark::onPreDisplayDraw();
+			TheDisplay->DRAW();
+			ZhrBenchmark::onPostDisplayDraw();
+		}
 	}
 
 	{

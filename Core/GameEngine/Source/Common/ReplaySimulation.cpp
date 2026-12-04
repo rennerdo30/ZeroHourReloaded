@@ -25,6 +25,7 @@
 #include "Common/LocalFileSystem.h"
 #include "Common/Recorder.h"
 #include "Common/WorkerProcess.h"
+#include "Common/ZhrBenchmark.h"
 #include "GameLogic/GameLogic.h"
 #include "GameClient/GameClient.h"
 
@@ -61,8 +62,19 @@ int ReplaySimulation::simulateReplaysInThisProcess(const std::vector<AsciiString
 		// If we are not in headless mode, we need to run the replay in the engine.
 		for (; s_replayIndex < s_replayCount; ++s_replayIndex)
 		{
-			TheRecorder->playbackFile(filenames[s_replayIndex]);
+			ZhrBenchmark::setReplayPath(filenames[s_replayIndex].str());
+			if (!TheRecorder->playbackFile(filenames[s_replayIndex]))
+			{
+				printf("Cannot open replay \"%s\"\n", filenames[s_replayIndex].str());
+				fflush(stdout);
+				numErrors++;
+				if (ZhrBenchmark::isActive())
+					ZhrBenchmark::onReplayFinished(TRUE);
+				continue;
+			}
 			TheGameEngine->execute();
+			if (ZhrBenchmark::isActive())
+				ZhrBenchmark::onReplayFinished(TRUE);
 			if (TheRecorder->sawCRCMismatch())
 				numErrors++;
 			if (!s_isRunning)
@@ -81,6 +93,7 @@ int ReplaySimulation::simulateReplaysInThisProcess(const std::vector<AsciiString
 		const AsciiString &filename = filenames[i];
 		printf("Simulating Replay \"%s\"\n", filename.str());
 		fflush(stdout);
+		ZhrBenchmark::setReplayPath(filename.str());
 		DWORD startTimeMillis = GetTickCount();
 		if (TheRecorder->simulateReplay(filename))
 		{
@@ -97,7 +110,9 @@ int ReplaySimulation::simulateReplaysInThisProcess(const std::vector<AsciiString
 							realTimeSec/60, realTimeSec%60, gameTimeSec/60, gameTimeSec%60, totalTimeSec/60, totalTimeSec%60);
 					fflush(stdout);
 				}
+				ZhrBenchmark::onPreLogicTick();
 				TheGameLogic->UPDATE();
+				ZhrBenchmark::onPostLogicTick();
 				if (TheRecorder->sawCRCMismatch())
 				{
 					numErrors++;
@@ -109,6 +124,8 @@ int ReplaySimulation::simulateReplaysInThisProcess(const std::vector<AsciiString
 			printf("Elapsed Time: %02d:%02d Game Time: %02d:%02d/%02d:%02d\n",
 					realTimeSec/60, realTimeSec%60, gameTimeSec/60, gameTimeSec%60, totalTimeSec/60, totalTimeSec%60);
 			fflush(stdout);
+			if (ZhrBenchmark::isActive())
+				ZhrBenchmark::onReplayFinished(TRUE);
 		}
 		else
 		{

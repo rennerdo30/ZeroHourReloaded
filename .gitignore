@@ -71,3 +71,7 @@ build.ninja
 ## Python
 __pycache__/
 *.pyc
+
+## Benchmark run outputs (replays/manifests in Benchmarks/replays/ stay tracked)
+/Benchmarks/results/
+/benchmarks/results/

@@ -36,6 +36,7 @@ use crate::texture::{GpuTexture, SamplerCache};
 use crate::types::{
     BufferId, ClearState, DeviceInfo, DrawUniforms, FogState, GpuLight, GraphicsMode,
     GraphicsSettings, RenderStats, SamplerDesc, TextureFormat, TextureId, VertexWw3d, Viewport,
+    VkFrameTelemetry,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -76,6 +77,7 @@ enum RenderTarget {
 struct FrameSlot {
     cmd: vk::CommandBuffer,
     in_flight_fence: vk::Fence,
+    timestamps_pending: bool,
     image_available: vk::Semaphore,
     uniform_ring: DynamicRingBuffer,
     uniform_set: vk::DescriptorSet,
@@ -87,6 +89,7 @@ struct FrameSlot {
 
 struct ActiveFrame {
     slot_index: usize,
+    cpu_begin_ms: f64,
     swapchain_image_index: Option<u32>,
     target_image: vk::Image,
     target_view: vk::ImageView,
@@ -99,6 +102,7 @@ struct ActiveFrame {
     extent: vk::Extent2D,
     rendering_begun: bool,
     msaa_active: bool,
+    msaa_samples_used: u32,
     has_3d_depth_writes: bool,
     ssao_applied: bool,
     smaa_applied: bool,
@@ -123,9 +127,13 @@ pub struct VulkanRenderer {
     uniform_pool: vk::DescriptorPool,
     texture_pool: vk::DescriptorPool,
     frames: Vec<FrameSlot>,
+    timestamp_pool: Option<vk::QueryPool>,
+    last_gpu_frame_ms: f64,
+    last_frame_telemetry: Option<VkFrameTelemetry>,
     frame_cursor: usize,
     frame_number: u64,
     start_time: Instant,
+    shader_time_override_sec: Option<f32>,
     frozen_time_sec: Option<f32>,
     paused_at: Option<Instant>,
     paused_accum_sec: f32,
@@ -292,6 +300,7 @@ impl VulkanRenderer {
             frames.push(FrameSlot {
                 cmd,
                 in_flight_fence,
+                timestamps_pending: false,
                 image_available,
                 uniform_ring,
                 uniform_set,
@@ -364,6 +373,22 @@ impl VulkanRenderer {
             None
         };
 
+        let timestamp_pool = if ctx.timestamp_valid_bits > 0 && ctx.timestamp_period_ns > 0.0 {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count((2 * FRAMES_IN_FLIGHT) as u32);
+            // SAFETY: The graphics queue supports timestamps and the count is nonzero.
+            match unsafe { ctx.device.create_query_pool(&info, None) } {
+                Ok(pool) => Some(pool),
+                Err(e) => {
+                    log::warn!("Vulkan GPU timestamps unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             ctx,
             target: Some(target),
@@ -376,9 +401,13 @@ impl VulkanRenderer {
             uniform_pool,
             texture_pool,
             frames,
+            timestamp_pool,
+            last_gpu_frame_ms: -1.0,
+            last_frame_telemetry: None,
             frame_cursor: 0,
             frame_number: 0,
             start_time: Instant::now(),
+            shader_time_override_sec: None,
             frozen_time_sec: None,
             paused_at: None,
             paused_accum_sec: 0.0,
@@ -417,6 +446,10 @@ impl VulkanRenderer {
         &self.ctx.device_info
     }
 
+    pub fn device_name(&self) -> &str {
+        &self.ctx.device_info.name
+    }
+
     pub fn available_devices(&self) -> &[DeviceInfo] {
         &self.ctx.available_devices
     }
@@ -450,6 +483,10 @@ impl VulkanRenderer {
 
     pub fn last_frame_stats(&self) -> RenderStats {
         self.stats
+    }
+
+    pub fn last_frame_telemetry(&self) -> Option<VkFrameTelemetry> {
+        self.last_frame_telemetry
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -972,6 +1009,34 @@ impl VulkanRenderer {
 
     // --- Frame Lifecycle ---
 
+    // The caller has already waited on the slot's fence. Never read its initial, unused queries.
+    fn collect_gpu_timestamps(&mut self, slot_index: usize) {
+        let Some(pool) = self.timestamp_pool else {
+            return;
+        };
+        if !std::mem::take(&mut self.frames[slot_index].timestamps_pending) {
+            return;
+        }
+        let mut ticks = [0u64; 2];
+        // SAFETY: This slot's two queries belong to the pool and their submission has completed.
+        let result = unsafe {
+            self.ctx.device.get_query_pool_results(
+                pool,
+                (slot_index * 2) as u32,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        self.last_gpu_frame_ms = if result.is_ok() {
+            // Mask the subtraction to handle devices whose timestamp counter wraps below 64 bits.
+            let mask = u64::MAX >> (64 - self.ctx.timestamp_valid_bits);
+            let elapsed_ticks = ticks[1].wrapping_sub(ticks[0]) & mask;
+            elapsed_ticks as f64 * f64::from(self.ctx.timestamp_period_ns) / 1_000_000.0
+        } else {
+            -1.0
+        };
+    }
+
     pub fn begin_frame(&mut self) -> Result<()> {
         if self.active_frame.is_some() {
             return Err(VkError::State(
@@ -979,17 +1044,15 @@ impl VulkanRenderer {
             ));
         }
 
+        let begin_start = Instant::now();
         let slot_index = self.frame_cursor;
-        self.frame_cursor = (self.frame_cursor + 1) % self.frames.len();
         self.stats = RenderStats::default();
 
         let fence = self.frames[slot_index].in_flight_fence;
         let image_available = self.frames[slot_index].image_available;
         // SAFETY: `fence` belongs to `ctx.device`.
-        unsafe {
-            self.ctx.device.wait_for_fences(&[fence], true, u64::MAX)?;
-            self.ctx.device.reset_fences(&[fence])?;
-        }
+        unsafe { self.ctx.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        self.collect_gpu_timestamps(slot_index);
 
         let (
             swapchain_image_index,
@@ -1071,6 +1134,20 @@ impl VulkanRenderer {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.ctx.device.begin_command_buffer(cmd, &begin)?;
         }
+        let cpu_begin_ms = begin_start.elapsed().as_secs_f64() * 1_000.0;
+        if let Some(pool) = self.timestamp_pool {
+            let query = (slot_index * 2) as u32;
+            // SAFETY: The slot fence was waited, so its query pair can be reset and reused.
+            unsafe {
+                self.ctx.device.cmd_reset_query_pool(cmd, pool, query, 2);
+                self.ctx.device.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    pool,
+                    query,
+                );
+            }
+        }
 
         // Zero-stall async texture hot-swap: record up to 8 completed 2x remastered textures directly
         // into this frame's command buffer (ZERO `submit_immediate()` / `vkQueueWaitIdle()` stalls!).
@@ -1150,8 +1227,10 @@ impl VulkanRenderer {
             && pp.depth_msaa_view().is_some();
 
         self.pending_clear = None;
+        self.frame_cursor = (slot_index + 1) % self.frames.len();
         self.active_frame = Some(ActiveFrame {
             slot_index,
+            cpu_begin_ms,
             swapchain_image_index,
             target_image,
             target_view,
@@ -1164,6 +1243,7 @@ impl VulkanRenderer {
             extent,
             rendering_begun: false,
             msaa_active,
+            msaa_samples_used: 1,
             has_3d_depth_writes: false,
             ssao_applied: false,
             smaa_applied: false,
@@ -1381,6 +1461,9 @@ impl VulkanRenderer {
         }
         apply_viewport_and_scissor(&self.ctx.device, cmd, self.viewport);
         af.rendering_begun = true;
+        if pp_msaa.is_some() {
+            af.msaa_samples_used = self.ctx.msaa_samples.as_raw();
+        }
         Ok(())
     }
 
@@ -1422,9 +1505,6 @@ impl VulkanRenderer {
             if do_ssao {
                 af.ssao_applied = true;
             }
-            if do_smaa {
-                af.smaa_applied = true;
-            }
             if do_backdrop {
                 af.backdrop_captured = true;
             }
@@ -1459,6 +1539,10 @@ impl VulkanRenderer {
             }
             if do_smaa {
                 pp.apply_smaa(&self.ctx.device, cmd, slot_index, self.graphics)?;
+                self.active_frame
+                    .as_mut()
+                    .expect("active frame")
+                    .smaa_applied = true;
             }
             if do_backdrop {
                 pp.capture_ui_backdrop(&self.ctx.device, cmd, slot_index)?;
@@ -1686,8 +1770,11 @@ impl VulkanRenderer {
             0.0
         };
         let time_sec = self
-            .frozen_time_sec
-            .unwrap_or_else(|| (self.start_time.elapsed().as_secs_f32() - self.paused_accum_sec).max(0.0));
+            .shader_time_override_sec
+            .or(self.frozen_time_sec)
+            .unwrap_or_else(|| {
+                (self.start_time.elapsed().as_secs_f32() - self.paused_accum_sec).max(0.0)
+            });
         draw_uniforms.water_params = [time_sec, glass_hint, screen_inv_w, screen_inv_h];
         if let Some((pos, str0, t0)) = self.wind_blast {
             let dt = if self.frozen_time_sec.is_some() {
@@ -2070,61 +2157,108 @@ impl VulkanRenderer {
             unsafe { self.ctx.device.cmd_pipeline_barrier2(cmd, &dep) };
         }
 
-        // SAFETY: Recording is finished.
-        unsafe { self.ctx.device.end_command_buffer(cmd)? };
+        // SAFETY: Rendering has ended and `cmd` is still recording.
+        unsafe {
+            if let Some(pool) = self.timestamp_pool {
+                self.ctx.device.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    pool,
+                    (af.slot_index * 2 + 1) as u32,
+                );
+            }
+            self.ctx.device.end_command_buffer(cmd)?;
+        }
 
         let cmd_bufs = [cmd];
-        if let (Some(img_idx), Some(RenderTarget::Windowed(sc))) =
-            (af.swapchain_image_index, &self.target)
-        {
-            let wait_sems = [slot.image_available];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let signal_sems = [sc.render_finished[img_idx as usize]];
-            let submit = [vk::SubmitInfo::default()
+        let window = match (af.swapchain_image_index, &self.target) {
+            (Some(img_idx), Some(RenderTarget::Windowed(sc))) => Some((img_idx, sc)),
+            _ => None,
+        };
+        let wait_sems = [slot.image_available];
+        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let signal_sems;
+        let mut submit = vk::SubmitInfo::default().command_buffers(&cmd_bufs);
+        if let Some((img_idx, sc)) = window {
+            signal_sems = [sc.render_finished[img_idx as usize]];
+            submit = submit
                 .wait_semaphores(&wait_sems)
                 .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(&cmd_bufs)
-                .signal_semaphores(&signal_sems)];
-            // SAFETY: Sync primitives belong to `ctx.device`.
-            unsafe {
-                self.ctx.device.queue_submit(
-                    self.ctx.graphics_queue,
-                    &submit,
-                    slot.in_flight_fence,
-                )?;
-            }
+                .signal_semaphores(&signal_sems);
+        } else {
+            signal_sems = [vk::Semaphore::null()];
+        }
 
+        // Reset here so a failed acquire or recording leaves the slot fence signaled.
+        let fence = slot.in_flight_fence;
+        // SAFETY: `begin_frame` waited for this slot's previous submission.
+        unsafe { self.ctx.device.reset_fences(&[fence])? };
+        let submit_start = Instant::now();
+        // SAFETY: The command buffer is recorded and the synchronization objects are valid.
+        unsafe {
+            self.ctx
+                .device
+                .queue_submit(self.ctx.graphics_queue, &[submit], fence)?;
+        }
+        let cpu_submit_ms = submit_start.elapsed().as_secs_f64() * 1_000.0;
+        self.frames[af.slot_index].timestamps_pending = self.timestamp_pool.is_some();
+
+        let is_offscreen = window.is_none();
+        let cpu_present_ms = if let Some((img_idx, sc)) = window {
             let swapchains = [sc.swapchain];
             let image_indices = [img_idx];
             let present_info = vk::PresentInfoKHR::default()
                 .wait_semaphores(&signal_sems)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            // SAFETY: Swapchain image is in PRESENT_SRC_KHR and signaled.
-            match unsafe {
+            let present_start = Instant::now();
+            // SAFETY: The submission transitions the image to PRESENT_SRC_KHR before signaling.
+            let result = unsafe {
                 sc.swapchain_loader
                     .queue_present(self.ctx.graphics_queue, &present_info)
-            } {
+            };
+            let elapsed_ms = present_start.elapsed().as_secs_f64() * 1_000.0;
+            match result {
                 Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     log::info!("Swapchain out of date on present; caller should resize");
                 }
                 Err(e) => return Err(e.into()),
             }
+            elapsed_ms
         } else {
-            let submit = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
-            // SAFETY: Headless submission synchronized by `in_flight_fence`.
-            unsafe {
-                self.ctx.device.queue_submit(
-                    self.ctx.graphics_queue,
-                    &submit,
-                    slot.in_flight_fence,
-                )?;
-                self.ctx
-                    .device
-                    .wait_for_fences(&[slot.in_flight_fence], true, u64::MAX)?;
-            }
-        }
+            // SAFETY: The headless command buffer was submitted with this fence.
+            unsafe { self.ctx.device.wait_for_fences(&[fence], true, u64::MAX)? };
+            self.collect_gpu_timestamps(af.slot_index);
+            -1.0
+        };
+
+        let (vram_used_bytes, vram_budget_bytes) = self.ctx.device_local_memory_usage_and_budget();
+        self.last_frame_telemetry = Some(VkFrameTelemetry {
+            frame_index: self.frame_number,
+            width: af.extent.width,
+            height: af.extent.height,
+            draw_calls: self.stats.draw_calls,
+            triangles: self.stats.triangles,
+            pipeline_binds: self.stats.pipeline_binds,
+            texture_binds: self.stats.texture_binds,
+            live_textures: self.textures.len() as u32,
+            remastered_textures: self.remastered_textures.len() as u32,
+            msaa_samples: af.msaa_samples_used,
+            smaa_enabled: u32::from(af.smaa_applied),
+            graphics_mode: self.graphics.mode as u32,
+            pbr_lighting: u32::from(self.graphics.pbr_lighting),
+            post_fx: u32::from(self.graphics.post_fx),
+            remaster_textures: u32::from(self.graphics.remaster_textures),
+            mesh_smoothing: 0,
+            is_offscreen: u32::from(is_offscreen),
+            cpu_begin_ms: af.cpu_begin_ms,
+            cpu_submit_ms,
+            cpu_present_ms,
+            gpu_frame_ms: self.last_gpu_frame_ms,
+            vram_used_bytes,
+            vram_budget_bytes,
+        });
 
         if let (Some(path), Some((staging, byte_len))) = (capture_path, capture_staging) {
             if af.swapchain_image_index.is_some() {
@@ -2132,7 +2266,7 @@ impl VulkanRenderer {
                 unsafe {
                     self.ctx
                         .device
-                        .wait_for_fences(&[slot.in_flight_fence], true, u64::MAX)?;
+                        .wait_for_fences(&[fence], true, u64::MAX)?;
                 }
             }
             let mut pixels = staging.mapped_slice()?[..byte_len].to_vec();
@@ -2169,6 +2303,11 @@ impl VulkanRenderer {
         }
 
         Ok(())
+    }
+
+    /// Uses a fixed shader clock while the override is set.
+    pub fn set_shader_time_override(&mut self, seconds: Option<f32>) {
+        self.shader_time_override_sec = seconds;
     }
 
     /// Freezes or unfreezes the shader animation clock (cloth waves, water ripples, caustics,
@@ -2233,6 +2372,9 @@ impl Drop for VulkanRenderer {
         // SAFETY: Wait for GPU idle, then destroy all owned Vulkan objects before `ctx` drops.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
+            if let Some(pool) = self.timestamp_pool.take() {
+                self.ctx.device.destroy_query_pool(pool, None);
+            }
         }
         let buffers: Vec<GpuBuffer> = self.buffers.drain().map(|(_, b)| b).collect();
         for b in buffers {
@@ -2357,5 +2499,76 @@ fn apply_viewport_and_scissor(device: &ash::Device, cmd: vk::CommandBuffer, vp: 
     unsafe {
         device.cmd_set_viewport(cmd, 0, &vk_vp);
         device.cmd_set_scissor(cmd, 0, &vk_scissor);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{look_at_lh, perspective_lh};
+
+    #[test]
+    fn headless_benchmark_reports_each_frame_and_fixes_water_time() {
+        let mut renderer = VulkanRenderer::new_headless(RendererConfig {
+            width: 96,
+            height: 96,
+            enable_validation: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let has_timestamps = renderer.ctx.timestamp_valid_bits > 0
+            && renderer.ctx.timestamp_period_ns > 0.0;
+        renderer.set_graphics_settings(GraphicsSettings::remastered());
+        let texture = renderer
+            .create_texture_2d(
+                8,
+                8,
+                TextureFormat::Rgba8Unorm,
+                &[24, 68, 112, 220].repeat(64),
+                SamplerDesc::default(),
+            )
+            .unwrap();
+        let vertices = [
+            VertexWw3d::new([-40.0, -40.0, 0.0], [0.0, 0.0, 1.0], [1.0; 4], [0.0, 0.0]),
+            VertexWw3d::new([40.0, -40.0, 0.0], [0.0, 0.0, 1.0], [1.0; 4], [4.0, 0.0]),
+            VertexWw3d::new([40.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0; 4], [4.0, 4.0]),
+            VertexWw3d::new([-40.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0; 4], [0.0, 4.0]),
+        ];
+        renderer.set_view(look_at_lh(Vec3::new(0.0, -45.0, 22.0), Vec3::ZERO, Vec3::Z));
+        renderer.set_projection(perspective_lh(50.0f32.to_radians(), 1.0, 1.0, 200.0));
+        renderer.set_shader(ShaderKey::ALPHA_BLEND);
+        renderer.set_texture(Some(texture));
+        renderer.set_material_hint(1);
+
+        let mut render = |frame_index, seconds| {
+            renderer.set_shader_time_override(seconds);
+            renderer.begin_frame().unwrap();
+            renderer
+                .clear(ClearState {
+                    clear_color: true,
+                    clear_depth_stencil: true,
+                    color: [0.04, 0.08, 0.14, 1.0],
+                    ..Default::default()
+                })
+                .unwrap();
+            renderer.draw_dynamic(&vertices, &[0, 1, 2, 0, 2, 3]).unwrap();
+            renderer.end_frame().unwrap();
+            let stats = renderer.last_frame_telemetry().unwrap();
+            assert_eq!(stats.frame_index, frame_index);
+            assert_eq!((stats.draw_calls, stats.triangles), (1, 2));
+            assert_eq!(stats.cpu_present_ms, -1.0);
+            if has_timestamps {
+                assert!(stats.gpu_frame_ms.is_finite() && stats.gpu_frame_ms >= 0.0);
+            } else {
+                assert_eq!(stats.gpu_frame_ms, -1.0);
+            }
+            renderer.readback_rgba8().unwrap()
+        };
+        let fixed = render(1, Some(1.25));
+        assert!(fixed == render(2, Some(1.25)), "fixed time changed water pixels");
+        let changed = render(3, Some(18.5));
+        assert!(fixed != changed, "changing shader time did not move the water");
+        assert!(render(4, None) != changed, "clearing the override left shader time fixed");
+        assert_eq!(renderer.validation_error_count(), 0);
     }
 }

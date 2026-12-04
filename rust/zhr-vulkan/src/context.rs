@@ -24,6 +24,8 @@ pub struct VkContext {
     pub device: ash::Device,
     pub graphics_queue_family: u32,
     pub graphics_queue: vk::Queue,
+    pub(crate) timestamp_valid_bits: u32,
+    pub(crate) timestamp_period_ns: f32,
     pub command_pool: vk::CommandPool,
     pub min_uniform_offset_alignment: u64,
     pub max_anisotropy: f32,
@@ -36,6 +38,7 @@ pub struct VkContext {
     pub smaa_enabled: bool,
     pub depth_format: vk::Format,
     pub allocator: Option<Allocator>,
+    memory_budget_enabled: bool,
     /// All enumerated Vulkan 1.3 capable GPUs (for `Renderer::Get_Render_Device_*`).
     pub available_devices: Vec<DeviceInfo>,
     pub selected_device_index: usize,
@@ -158,7 +161,7 @@ impl VkContext {
         // Enumerate physical devices supporting Vulkan 1.3 + graphics queue.
         // SAFETY: `instance` is valid.
         let raw_devices = unsafe { instance.enumerate_physical_devices()? };
-        let mut candidates: Vec<(vk::PhysicalDevice, u32, DeviceInfo, i32)> = Vec::new();
+        let mut candidates = Vec::new();
 
         for pd in raw_devices {
             // SAFETY: `pd` belongs to `instance`.
@@ -168,11 +171,10 @@ impl VkContext {
             }
             // SAFETY: `pd` belongs to `instance`.
             let qfams = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-            let Some(gfx_family) = qfams
+            let Some((gfx_family, queue_properties)) = qfams
                 .iter()
                 .enumerate()
                 .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-                .map(|(i, _)| i as u32)
             else {
                 continue;
             };
@@ -190,7 +192,7 @@ impl VkContext {
             };
             candidates.push((
                 pd,
-                gfx_family,
+                gfx_family as u32,
                 DeviceInfo {
                     name,
                     is_discrete,
@@ -199,6 +201,7 @@ impl VkContext {
                     device_id: props.device_id,
                 },
                 score,
+                queue_properties.timestamp_valid_bits,
             ));
         }
 
@@ -212,7 +215,7 @@ impl VkContext {
             .filter(|&idx| idx < candidates.len())
             .unwrap_or(0);
         let available_devices: Vec<DeviceInfo> = candidates.iter().map(|c| c.2.clone()).collect();
-        let (physical_device, graphics_queue_family, device_info, _) =
+        let (physical_device, graphics_queue_family, device_info, _, timestamp_valid_bits) =
             candidates.swap_remove(selected_device_index);
 
         // SAFETY: `physical_device` is valid.
@@ -267,24 +270,27 @@ impl VkContext {
             .queue_priorities(&queue_priority)];
 
         let mut device_exts: Vec<*const i8> = Vec::new();
-        let mut hdr_metadata_supported = false;
+        // SAFETY: `physical_device` belongs to `instance`.
+        let available_device_exts =
+            unsafe { instance.enumerate_device_extension_properties(physical_device) }
+                .unwrap_or_default();
+        let has_dev_ext = |name: &CStr| {
+            available_device_exts.iter().any(|e| {
+                // SAFETY: Vulkan guarantees NUL-terminated extension names.
+                unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name }
+            })
+        };
+        let hdr_metadata_supported =
+            display_handle.is_some() && has_dev_ext(ash::ext::hdr_metadata::NAME);
         if display_handle.is_some() {
             device_exts.push(ash::khr::swapchain::NAME.as_ptr());
-            // Enable VK_EXT_hdr_metadata when supported so HDR10 monitors receive real ST.2086 mastering metadata.
-            if let Ok(avail_dev_exts) = unsafe {
-                instance.enumerate_device_extension_properties(physical_device)
-            } {
-                let has_dev_ext = |name: &CStr| {
-                    avail_dev_exts.iter().any(|e| {
-                        // SAFETY: Vulkan guarantees null-terminated extension names.
-                        unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name }
-                    })
-                };
-                if has_dev_ext(ash::ext::hdr_metadata::NAME) {
-                    device_exts.push(ash::ext::hdr_metadata::NAME.as_ptr());
-                    hdr_metadata_supported = true;
-                }
-            }
+        }
+        if hdr_metadata_supported {
+            device_exts.push(ash::ext::hdr_metadata::NAME.as_ptr());
+        }
+        let memory_budget_enabled = has_dev_ext(ash::ext::memory_budget::NAME);
+        if memory_budget_enabled {
+            device_exts.push(ash::ext::memory_budget::NAME.as_ptr());
         }
 
         let enabled_features = vk::PhysicalDeviceFeatures::default()
@@ -342,6 +348,8 @@ impl VkContext {
             device,
             graphics_queue_family,
             graphics_queue,
+            timestamp_valid_bits,
+            timestamp_period_ns: props.limits.timestamp_period,
             command_pool,
             min_uniform_offset_alignment,
             max_anisotropy,
@@ -354,6 +362,7 @@ impl VkContext {
             smaa_enabled,
             depth_format,
             allocator: Some(allocator),
+            memory_budget_enabled,
             available_devices,
             selected_device_index,
         })
@@ -367,6 +376,31 @@ impl VkContext {
 
     pub fn validation_error_count(&self) -> usize {
         self.validation_errors.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn device_local_memory_usage_and_budget(&self) -> (u64, u64) {
+        if !self.memory_budget_enabled {
+            return (0, 0);
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: The device extension was enabled and memory properties2 is core in Vulkan 1.3.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.physical_device, &mut properties);
+        }
+        let memory = properties.memory_properties;
+        let (mut used_bytes, mut budget_bytes) = (0u64, 0u64);
+        for (i, heap) in memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+        {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                used_bytes = used_bytes.saturating_add(budget.heap_usage[i]);
+                budget_bytes = budget_bytes.saturating_add(budget.heap_budget[i]);
+            }
+        }
+        (used_bytes, budget_bytes)
     }
 
     /// Executes a one-shot command buffer synchronously on the graphics queue (used for uploads/readbacks).

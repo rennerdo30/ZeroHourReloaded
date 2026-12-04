@@ -197,6 +197,9 @@ public:
 	virtual void setVulkanFreezeTime(Bool frozen) override;
 	virtual void setVulkanWireframe(Bool enabled) override;
 	virtual void requestVulkanCapture(const char* pngPath, const char* statsPath) override;
+	virtual Bool getVulkanLastFrameStats(VulkanFrameBenchmarkStats& outStats) const override;
+	virtual void getVulkanDeviceName(char* outBuf, size_t outCap) const override;
+	virtual void setVulkanShaderTimeOverride(Real seconds) override;
 
 protected:
 

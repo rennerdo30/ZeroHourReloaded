@@ -25,6 +25,7 @@
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
 #include "Common/Recorder.h"
+#include "Common/ZhrBenchmark.h"
 #include "Common/file.h"
 #include "Common/FileSystem.h"
 #include "Common/PlayerList.h"
@@ -988,6 +989,13 @@ void RecorderClass::handleCRCMessage(UnsignedInt newCRC, Int playerIndex, Bool f
 	if (isLocalPlayer)
 	{
 		UnsignedInt playbackCRC = m_crcInfo.readCRC();
+		const UnsignedInt crcFrame = (TheGameLogic->getFrame() > m_crcInfo.GetQueueSize())
+			? (TheGameLogic->getFrame() - m_crcInfo.GetQueueSize() - 1)
+			: 0u;
+		if (TheGameLogic->getFrame() > 0)
+		{
+			ZhrBenchmark::onCrcComparison(crcFrame, playbackCRC, newCRC);
+		}
 		//DEBUG_LOG(("RecorderClass::handleCRCMessage() - Comparing CRCs of InGame:%8.8X Replay:%8.8X Frame:%d from Player %d",
 		//	playbackCRC, newCRC, TheGameLogic->getFrame()-m_crcInfo.GetQueueSize()-1, playerIndex));
 		if (TheGameLogic->getFrame() > 0 && newCRC != playbackCRC && !m_crcInfo.sawCRCMismatch())
@@ -997,11 +1005,12 @@ void RecorderClass::handleCRCMessage(UnsignedInt newCRC, Int playerIndex, Bool f
 			// the mismatch first happened in case the NetCRCInterval is set to 1 during the game.
 			const UnsignedInt mismatchFrame = TheGameLogic->getFrame() - m_crcInfo.GetQueueSize() - 1;
 
-			if (TheDebugIgnoreReplaySyncErrors)
+			if (TheDebugIgnoreReplaySyncErrors || ZhrBenchmark::isNonBlockingCrcCheck())
 			{
 				DEBUG_LOG(("Replay CRC mismatch ignored\nInGame:%8.8X Replay:%8.8X\nFrame:%d",
 					playbackCRC, newCRC, mismatchFrame));
-				printf("CRC Mismatch in Frame %d (ignored) InGame:%8.8X Replay:%8.8X\n", mismatchFrame, playbackCRC, newCRC);
+				if (TheDebugIgnoreReplaySyncErrors)
+					printf("CRC Mismatch in Frame %d (ignored) InGame:%8.8X Replay:%8.8X\n", mismatchFrame, playbackCRC, newCRC);
 				return;
 			}
 

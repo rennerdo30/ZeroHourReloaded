@@ -8,7 +8,7 @@ use zhr_audio::{AudioEngine, VoiceKind};
 use zhr_vulkan::shader::{DepthCompare, ShaderKey, StencilOp, StencilState};
 use zhr_vulkan::types::{
     BufferId, ClearState, FogState, GpuLight, GraphicsMode, GraphicsSettings, SamplerDesc,
-    TextureFormat, TextureId, VertexWw3d, Viewport,
+    TextureFormat, TextureId, VertexWw3d, Viewport, VkFrameTelemetry,
 };
 use zhr_vulkan::{RendererConfig, VulkanRenderer};
 
@@ -310,6 +310,32 @@ pub extern "C" fn zhr_vk_device_name(index: i32) -> *const c_char {
         .unwrap_or(c"".as_ptr())
 }
 
+/// Copies the selected Vulkan device's name and returns the byte count, excluding the NUL.
+///
+/// # Safety
+/// A non-null `out_buf` must be writable for `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zhr_vk_get_device_name(out_buf: *mut c_char, out_cap: usize) -> usize {
+    if out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let guard = vk_state().lock().expect("vk state poisoned");
+    let name = guard
+        .renderer
+        .as_ref()
+        .map_or("", VulkanRenderer::device_name);
+    let mut len = name.len().min(out_cap - 1);
+    while !name.is_char_boundary(len) {
+        len -= 1;
+    }
+    // SAFETY: The caller provides `out_cap` writable bytes and `len < out_cap`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(name.as_ptr(), out_buf.cast::<u8>(), len);
+        out_buf.add(len).write(0);
+    }
+    len
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zhr_vk_begin_frame() -> i32 {
     let mut guard = vk_state().lock().expect("vk state poisoned");
@@ -351,6 +377,36 @@ pub extern "C" fn zhr_vk_end_frame() -> i32 {
             }
             0
         }
+    }
+}
+
+/// Copies the last frame telemetry. Returns false if no renderer or frame is available.
+///
+/// # Safety
+/// A non-null `out_stats` must be aligned and writable for one `VkFrameTelemetry`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zhr_vk_get_last_frame_stats(out_stats: *mut VkFrameTelemetry) -> bool {
+    if out_stats.is_null() {
+        return false;
+    }
+    let guard = vk_state().lock().expect("vk state poisoned");
+    let Some(stats) = guard
+        .renderer
+        .as_ref()
+        .and_then(VulkanRenderer::last_frame_telemetry)
+    else {
+        return false;
+    };
+    // SAFETY: The caller provides an aligned writable struct pointer.
+    unsafe { out_stats.write(stats) };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zhr_vk_set_shader_time_override(seconds: f32) {
+    let mut guard = vk_state().lock().expect("vk state poisoned");
+    if let Some(renderer) = guard.renderer.as_mut() {
+        renderer.set_shader_time_override((seconds.is_finite() && seconds >= 0.0).then_some(seconds));
     }
 }
 
@@ -1539,9 +1595,48 @@ mod tests {
         let name_ptr = zhr_vk_device_name(zhr_vk_selected_device());
         let name = unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap();
         assert!(!name.is_empty());
-        assert_eq!(zhr_vk_begin_frame(), 1);
-        assert_eq!(zhr_vk_clear(true, true, 0.1, 0.2, 0.3, 1.0, 1.0, 0), 1);
-        assert_eq!(zhr_vk_end_frame(), 1);
+        let mut name_buf = vec![0; name.len() + 1];
+        assert_eq!(
+            unsafe { zhr_vk_get_device_name(name_buf.as_mut_ptr(), name_buf.len()) },
+            name.len()
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_bytes(),
+            name.as_bytes()
+        );
+        let mut nul_only = [1];
+        assert_eq!(unsafe { zhr_vk_get_device_name(nul_only.as_mut_ptr(), 1) }, 0);
+        assert_eq!(nul_only, [0]);
+
+        zhr_vk_set_graphics_mode(0, false, false);
+        let mut stats = VkFrameTelemetry::default();
+        assert!(!unsafe { zhr_vk_get_last_frame_stats(&mut stats) });
+        for frame_index in 1..=3 {
+            assert_eq!(zhr_vk_begin_frame(), 1);
+            if frame_index > 1 {
+                assert!(unsafe { zhr_vk_get_last_frame_stats(&mut stats) });
+                assert_eq!(stats.frame_index, frame_index - 1);
+            }
+            assert_eq!(zhr_vk_clear(true, true, 0.1, 0.2, 0.3, 1.0, 1.0, 0), 1);
+            assert_eq!(zhr_vk_end_frame(), 1);
+
+            assert!(unsafe { zhr_vk_get_last_frame_stats(&mut stats) });
+            assert_eq!(stats.frame_index, frame_index);
+            assert_eq!((stats.width, stats.height), (64, 64));
+            assert_eq!((stats.draw_calls, stats.triangles), (0, 0));
+            assert_eq!((stats.msaa_samples, stats.smaa_enabled), (1, 0));
+            assert_eq!(stats.graphics_mode, 0);
+            assert_eq!(stats.is_offscreen, 1);
+            assert!(stats.cpu_begin_ms.is_finite() && stats.cpu_begin_ms >= 0.0);
+            assert!(stats.cpu_submit_ms.is_finite() && stats.cpu_submit_ms >= 0.0);
+            assert_eq!(stats.cpu_present_ms, -1.0);
+            assert!(
+                stats.gpu_frame_ms == -1.0
+                    || (stats.gpu_frame_ms.is_finite() && stats.gpu_frame_ms >= 0.0)
+            );
+        }
+        assert!(!unsafe { zhr_vk_get_last_frame_stats(std::ptr::null_mut()) });
         zhr_vk_shutdown();
+        assert!(!unsafe { zhr_vk_get_last_frame_stats(&mut stats) });
     }
 }

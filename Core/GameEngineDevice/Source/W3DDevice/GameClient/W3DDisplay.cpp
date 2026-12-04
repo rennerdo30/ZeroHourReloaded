@@ -3549,3 +3549,57 @@ void W3DDisplay::requestVulkanCapture(const char* pngPath, const char* statsPath
 	(void)pngPath; (void)statsPath;
 #endif
 }
+
+Bool W3DDisplay::getVulkanLastFrameStats(VulkanFrameBenchmarkStats& outStats) const
+{
+#ifdef ZHR_VULKAN_BACKEND
+	ZhrVkFrameStats raw{};
+	if (!zhr_vk_get_last_frame_stats(&raw))
+		return FALSE;
+	outStats.frameIndex = raw.frame_index;
+	outStats.width = raw.width;
+	outStats.height = raw.height;
+	outStats.drawCalls = raw.draw_calls;
+	outStats.triangles = raw.triangles;
+	outStats.pipelineBinds = raw.pipeline_binds;
+	outStats.textureBinds = raw.texture_binds;
+	outStats.liveTextures = raw.live_textures;
+	outStats.remasteredTextures = raw.remastered_textures;
+	outStats.msaaSamples = raw.msaa_samples;
+	outStats.smaaEnabled = raw.smaa_enabled;
+	outStats.graphicsMode = raw.graphics_mode;
+	outStats.pbrLighting = raw.pbr_lighting;
+	outStats.postFx = raw.post_fx;
+	outStats.remasterTextures = raw.remaster_textures;
+	outStats.meshSmoothing = zhr_vk_get_mesh_smoothing() ? 1u : 0u;
+	outStats.isOffscreen = raw.is_offscreen;
+	outStats.cpuBeginMs = raw.cpu_begin_ms;
+	outStats.cpuSubmitMs = raw.cpu_submit_ms;
+	outStats.cpuPresentMs = raw.cpu_present_ms;
+	outStats.gpuFrameMs = raw.gpu_frame_ms;
+	outStats.vramUsedBytes = raw.vram_used_bytes;
+	outStats.vramBudgetBytes = raw.vram_budget_bytes;
+	return TRUE;
+#else
+	(void)outStats;
+	return FALSE;
+#endif
+}
+
+void W3DDisplay::getVulkanDeviceName(char* outBuf, size_t outCap) const
+{
+#ifdef ZHR_VULKAN_BACKEND
+	zhr_vk_get_device_name(outBuf, outCap);
+#else
+	if (outBuf && outCap > 0) outBuf[0] = '\0';
+#endif
+}
+
+void W3DDisplay::setVulkanShaderTimeOverride(Real seconds)
+{
+#ifdef ZHR_VULKAN_BACKEND
+	zhr_vk_set_shader_time_override(static_cast<float>(seconds));
+#else
+	(void)seconds;
+#endif
+}
